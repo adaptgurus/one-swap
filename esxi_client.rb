@@ -282,6 +282,32 @@ class ESXi::Client
         live_execution(cmd, message)
     end
 
+    # Final delta transfer only accepts canonical datastore paths with a
+    # finite shell-safe character set. Refuse unsupported names rather than
+    # interpolate untrusted VMX paths into the legacy SSH/SCP command strings.
+    def self.verifiable_delta_path?(path)
+        return false unless path.is_a?(String) && path.start_with?(DATASTORES_PATH + '/')
+        parts = path.delete_prefix(DATASTORES_PATH + '/').split('/', -1)
+        parts.length >= 2 && parts.all? do |part|
+            part != '.' && part != '..' && part.match?(/\A[A-Za-z0-9_.-]+\z/)
+        end
+    end
+
+    def delta_sha256_available?
+        stdout, _stderr, ok = ssh('command -v sha256sum')
+        ok && !stdout.strip.empty?
+    end
+
+    def delta_file_sha256(path)
+        return nil unless self.class.verifiable_delta_path?(path)
+
+        stdout, _stderr, ok = ssh("sha256sum \"#{path}\"")
+        return nil unless ok
+
+        match = stdout.match(/\A([a-fA-F0-9]{64}) [ *]#{Regexp.escape(path)}\n?\z/)
+        match && match[1].downcase
+    end
+
     def file_size_bytes(path)
         if !path.start_with?(DATASTORES_PATH) || path.include?("'")
             @logger.error "Refusing to read file size outside datastore path: #{path}"

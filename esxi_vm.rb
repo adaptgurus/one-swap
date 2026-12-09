@@ -1,4 +1,6 @@
 require 'tempfile'
+require 'digest'
+require 'json'
 require 'time'
 require 'yaml'
 require_relative 'esxi_client'
@@ -108,6 +110,15 @@ class ESXi::VirtualMachine
 
     def live2kvm_prepare(target_dir)
         puts "Starting delta prepare for VM #{@name}."
+        marker = File.join(live2kvm_transfer_dir(target_dir), 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous final delta apply exists; refusing destructive re-prepare'
+            return false
+        end
+        unless ESXi::Client.verifiable_delta_path?(@vmx_file) && @client.delta_sha256_available?
+            @logger.error 'Final delta path or SHA-256 capability unavailable; refusing prepare'
+            return false
+        end
         puts 'Running delta prepare prechecks...'
         return false unless live_storage_transfer_precheck
         puts 'Delta prepare prechecks completed.'
@@ -223,6 +234,7 @@ class ESXi::VirtualMachine
         puts 'Writing prepared delta state...'
         state = {
             'vm_name' => @name,
+            'vm_id' => @id,
             'vm_storage_path' => @vm_storage,
             'datastore_path' => "#{ESXi::Client::DATASTORES_PATH}/#{@datastore}",
             'snapshot_name' => snapshot_name,
@@ -255,57 +267,92 @@ class ESXi::VirtualMachine
         state = read_live2kvm_state(target_dir)
         return false unless state
 
+        # The prepared state must bind this VM and this exact work directory.
+        # A prior apply marker means the raw bases may already have changed:
+        # never replay sesparse against an ambiguous partially applied base.
+        unless prepared_delta_binding?(target_dir, state)
+            @logger.error 'Final delta state is unbound; operator reconciliation required'
+            return false
+        end
         transfer_dir = state['transfer_dir']
         convert_dir = state['convert_dir']
         results_dir = state['results_dir']
-        @clone_dir = state['clone_dir'] || @clone_dir
+        @clone_dir = state['clone_dir']
+        marker = File.join(transfer_dir, 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous prior delta apply; operator reconciliation required'
+            return false
+        end
+        files = final_delta_file_plan(state)
+        unless files && @client.delta_sha256_available?
+            @logger.error 'Final delta paths or remote SHA-256 capability are unavailable; refusing shutdown'
+            return false
+        end
 
         t0 = Time.now
         @logger.warn "Gracefully shutting down VM #{@name}. Downtime begins"
-        if !graceful_shutdown
-            message = "VM #{@name} is not confirmed powered off after graceful shutdown; " \
-                      'final delta not read, source not restarted, operator reconciliation required'
-            live_storage_transfer_cleanup(transfer_dir, message)
-            return false
-        end
-        unless poweroff?
-            message = "VM #{@name} power state changed after shutdown; refusing to read the final delta"
-            live_storage_transfer_cleanup(transfer_dir, message)
+        unless graceful_shutdown && poweroff?
+            @logger.error "VM #{@name} is not confirmed powered off; preserving prepared state for reconciliation"
             return false
         end
 
-        # transfer and apply active snapshot vmdk
-        state['disks'].each do |disk_data|
-            # alma9-clone_17-000022.vmdk
-            # alma9-clone --> vm name
-            # _17 --> disk identifier
-            # --> 000022 snapshots
-            disk = disk_data['active_snapshot_descriptor']
-            snapshot_extent = disk_data['active_snapshot_extent']
+        # The snapshot mapping recorded at prepare must still describe the
+        # source VM after shutdown, not an intervening snapshot/reconfiguration.
+        refresh_vmx
+        expected_disks = state['disks'].map { |disk| disk['active_snapshot_descriptor'] }
+        unless active_disks.sort == expected_disks.sort && poweroff?
+            @logger.error 'Source snapshot mapping changed since prepare; preserving state'
+            return false
+        end
 
-            # copy vmdk metadata + bits
-            [disk, snapshot_extent].each do |file|
-                source = storage_path(file)
-
-                next if @client.pull_files(source, transfer_dir)
-
-                message = "failed vmdk file #{disk} transfer"
-                live_storage_transfer_cleanup(transfer_dir, message)
+        # Copy and verify ALL descriptors and extents before modifying any
+        # prepared raw disk. The source hash and size must be stable across
+        # the transfer, and the local file must match both.
+        manifest = []
+        files.each do |file|
+            receipt = verified_final_delta_file(file, transfer_dir)
+            unless receipt
+                @logger.error "Final delta verification failed for #{file}; preserving source and prepared state"
                 return false
             end
-
-            # apply active snapshot to flat converted disk
-            snapshot = "#{transfer_dir}/#{snapshot_extent}"
-            parent = disk_data['converted_raw_base_path']
-
-            next if @client.apply_vmdk_snapshot_to_raw(snapshot, parent)
-
-            message = "failed applying snapshot #{snapshot} to raw parent disk #{parent}"
-            live_storage_transfer_cleanup(transfer_dir, message)
+            manifest << receipt
+        end
+        unless poweroff? && final_delta_manifest_valid?(manifest, transfer_dir) &&
+               final_delta_parent_bindings_valid?(state)
+            @logger.error 'Final delta manifest changed or source is not off; refusing apply'
             return false
         end
 
-        converted_disks = Dir.children(convert_dir)
+        # Durably mark the apply boundary BEFORE its first irreversible raw
+        # write. A crash or failed apply leaves the marker and all files in
+        # place; the next commit refuses automatic replay. This is not a
+        # mid-apply resume protocol.
+        begin
+            File.open(marker, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |f|
+                f.write(JSON.generate({'schema' => 1, 'vm_id' => @id, 'vm_storage_path' => @vm_storage,
+                                       'snapshot_name' => state['snapshot_name'], 'files' => manifest}))
+                f.flush
+                f.fsync
+            end
+            File.open(transfer_dir, File::RDONLY) { |dir| dir.fsync }
+        rescue StandardError => e
+            @logger.error "Unable to persist exclusive final delta apply boundary: #{e.class}"
+            return false
+        end
+
+        state['disks'].each do |disk_data|
+            snapshot = File.join(transfer_dir, disk_data['active_snapshot_extent'])
+            parent = disk_data['converted_raw_base_path']
+            disk_names = [disk_data['active_snapshot_descriptor'], disk_data['active_snapshot_extent']]
+            disk_manifest = manifest.select { |entry| disk_names.include?(entry['name']) }
+            unless poweroff? && disk_manifest.length == 2 && final_delta_manifest_valid?(disk_manifest, transfer_dir) &&
+                   @client.apply_vmdk_snapshot_to_raw(snapshot, parent)
+                @logger.error "Final delta apply failed or is uncertain for #{snapshot}; preserving marker and state"
+                return false
+            end
+        end
+
+        converted_disks = state['disks'].map { |disk| File.basename(disk['converted_raw_base_path']) }
         os_morph_seconds = 0.0
         os_morph_disks_tried = 0
         converted_disks.each do |disk|
@@ -326,10 +373,14 @@ class ESXi::VirtualMachine
             end
 
             message = "Failed to morph OS for VM #{@name}"
-            live_storage_transfer_cleanup(transfer_dir, message)
+            @logger.error message
             return false
         end
 
+        unless poweroff?
+            @logger.error 'Source power state changed before publishing converted disks; preserving apply marker'
+            return false
+        end
         FileUtils.mv(convert_dir, results_dir)
         write_live2kvm_metrics(target_dir, {
                                    'delta_os_morph_seconds' => os_morph_seconds,
@@ -416,6 +467,11 @@ class ESXi::VirtualMachine
 
     def live2kvm_cleanup(target_dir)
         puts "Cleaning prepared delta migration for VM #{@name}"
+        marker = File.join(live2kvm_transfer_dir(target_dir), 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous final delta apply exists; refusing automatic cleanup'
+            return false
+        end
         state = read_live2kvm_state(target_dir)
         if state.nil?
             puts "No prepared delta state found at #{live2kvm_state_file(target_dir)}."
@@ -496,6 +552,126 @@ class ESXi::VirtualMachine
     end
 
     private
+
+    def prepared_delta_binding?(target_dir, state)
+        return false unless state.is_a?(Hash) && state['vm_name'] == @name &&
+                            state['vm_id'] == @id &&
+                            state['vm_storage_path'] == @vm_storage &&
+                            state['transfer_dir'] == live2kvm_transfer_dir(target_dir) &&
+                            state['convert_dir'] == File.join(state['transfer_dir'], 'convert') &&
+                            state['results_dir'] == live2kvm_results_dir(target_dir) &&
+                            !File.exist?(state['results_dir']) && !File.symlink?(state['results_dir']) &&
+                            ESXi::Client.verifiable_delta_path?(@vmx_file) &&
+                            state['clone_dir'] == "#{@vm_storage}/vmkfstools_output" &&
+                            state['snapshot_name'].is_a?(String) && !state['snapshot_name'].empty?
+
+        [state['transfer_dir'], state['convert_dir']].all? do |path|
+            info = File.lstat(path)
+            path.match?(/\A\/[A-Za-z0-9_./-]+\z/) && File.expand_path(path) == path &&
+                info.directory? && !info.symlink? && (info.mode & 0o022).zero?
+        end
+    rescue StandardError
+        false
+    end
+
+    def final_delta_file_plan(state)
+        disks = state['disks']
+        return nil unless disks.is_a?(Array) && !disks.empty?
+
+        names = []
+        parents = []
+        disks.each do |disk|
+            return nil unless disk.is_a?(Hash)
+
+            descriptor = disk['active_snapshot_descriptor']
+            extent = disk['active_snapshot_extent']
+            base = disk['parent_base_descriptor']
+            return nil unless [descriptor, extent, base].all? { |name|
+                name.is_a?(String) && name.match?(/\A[A-Za-z0-9_.-]+\.vmdk\z/) &&
+                    ESXi::Client.verifiable_delta_path?(storage_path(name))
+            }
+            return nil unless extent == "#{descriptor.chomp('.vmdk')}-sesparse.vmdk"
+
+            parent = disk['converted_raw_base_path']
+            return nil unless parent == File.join(state['convert_dir'], "#{base.chomp('.vmdk')}.raw")
+
+            info = File.lstat(parent)
+            return nil unless info.file? && !info.symlink? && info.size.positive? && info.nlink == 1
+            names.concat([descriptor, extent])
+            parents << parent
+        end
+        return nil unless names.uniq.length == names.length && parents.uniq.length == parents.length
+        return nil unless Dir.children(state['convert_dir']).sort == parents.map { |path| File.basename(path) }.sort
+
+        names
+    rescue StandardError
+        nil
+    end
+
+    def verified_final_delta_file(name, transfer_dir)
+        source = storage_path(name)
+        return nil unless ESXi::Client.verifiable_delta_path?(source) && poweroff?
+
+        before_hash = @client.delta_file_sha256(source)
+        before_size = @client.file_size_bytes(source)
+        return nil unless before_hash && before_size && before_size.positive?
+
+        Tempfile.create(['.oneswap-delta-', '.part'], transfer_dir) do |part|
+            part_path = part.path
+            part.close
+            return nil unless @client.pull_files(source, Shellwords.escape(part_path))
+
+            info = File.lstat(part_path)
+            return nil unless info.file? && !info.symlink? && info.nlink == 1 && info.size == before_size
+            return nil unless Digest::SHA256.file(part_path).hexdigest == before_hash
+            return nil unless poweroff? && @client.file_size_bytes(source) == before_size &&
+                              @client.delta_file_sha256(source) == before_hash && poweroff?
+
+            # Publish only a fully verified file. Reject pre-existing nonregular
+            # destinations; the directory and operation own the final basename.
+            target = File.join(transfer_dir, name)
+            if File.exist?(target) || File.symlink?(target)
+                previous = File.lstat(target)
+                return nil unless previous.file? && !previous.symlink? && previous.nlink == 1
+            end
+            File.chmod(0o600, part_path)
+            File.open(part_path, File::RDONLY) { |f| f.fsync }
+            File.rename(part_path, target)
+            File.open(transfer_dir, File::RDONLY) { |dir| dir.fsync }
+        end
+        {'name' => name, 'bytes' => before_size, 'sha256' => before_hash}
+    rescue StandardError => e
+        @logger.error "Final delta verification error: #{e.class}"
+        nil
+    end
+
+    def final_delta_parent_bindings_valid?(state)
+        state['disks'].all? do |disk|
+            path = File.join(state['transfer_dir'], disk['active_snapshot_descriptor'])
+            # Descriptors must name the exact prepared base and snapshot extent.
+            # Bound descriptor reads to one MiB; the data extent is separate.
+            next false if File.size(path) > 1024 * 1024
+
+            raw = File.binread(path)
+            parents = raw.scan(/^\s*parentFileNameHint\s*=\s*"([^"\r\n]+)"\s*$/)
+            extents = raw.scan(/^\s*RW\s+\d+\s+SESPARSE\s+"([^"\r\n]+)"\s*$/i)
+            parents == [[disk['parent_base_descriptor']]] &&
+                extents == [[disk['active_snapshot_extent']]]
+        end
+    rescue StandardError
+        false
+    end
+
+    def final_delta_manifest_valid?(manifest, transfer_dir)
+        !manifest.empty? && manifest.all? do |entry|
+            path = File.join(transfer_dir, entry.fetch('name'))
+            info = File.lstat(path)
+            info.file? && !info.symlink? && info.nlink == 1 && info.size == entry.fetch('bytes') &&
+                Digest::SHA256.file(path).hexdigest == entry.fetch('sha256')
+        end
+    rescue StandardError
+        false
+    end
 
     def live2kvm_transfer_dir(target_dir)
         "#{target_dir}/esxi_client-#{@name}"
