@@ -2276,6 +2276,76 @@ _EOF_"
         puts 'Do not leave the prepared snapshot active indefinitely, because the delta can grow very large.'
     end
 
+    # Read-only source security/shape facts for LayerSentry preflight. Every
+    # field is derived from the vCenter VirtualMachineConfigInfo; a value that
+    # cannot be determined is omitted so the consumer treats it as UNKNOWN.
+    # snapshot_count excludes OneSwap's own staged-delta snapshot so a
+    # prepared warm import does not invalidate its own cutover.
+    def vmware_inventory_compatibility
+        config = @props['config']
+        result = {}
+        firmware = config[:firmware].to_s.downcase
+        result['firmware'] = firmware == 'efi' ? 'uefi' : firmware unless firmware.empty?
+        boot = config[:bootOptions]
+        if boot && boot.respond_to?(:efiSecureBootEnabled)
+            result['secure_boot'] = boot.efiSecureBootEnabled ? true : false
+        elsif firmware == 'bios'
+            result['secure_boot'] = false
+        end
+
+        devices = Array(config[:hardware][:device])
+        result['vtpm'] = devices.any? {|d| d.class.to_s.end_with?('VirtualTPM') }
+        result['encrypted'] = (config.respond_to?(:keyId) && !config.keyId.nil?) ||
+                              devices.grep(RbVmomi::VIM::VirtualDisk).any? do |d|
+                                  backing = d.respond_to?(:backing) ? d.backing : nil
+                                  backing && backing.respond_to?(:keyId) && !backing.keyId.nil?
+                              end
+        passthrough = devices.count do |d|
+            name = d.class.to_s
+            name.end_with?('VirtualPCIPassthrough') || name.end_with?('VirtualSriovEthernetCard') ||
+                (d.is_a?(RbVmomi::VIM::VirtualDisk) && d.backing.class.to_s.end_with?('VirtualDiskRawDiskMappingVer1BackingInfo') &&
+                 d.backing.respond_to?(:compatibilityMode) && d.backing.compatibilityMode.to_s == 'physicalMode')
+        end
+        result['passthrough_devices'] = passthrough
+        result['snapshot_count'] = vmware_user_snapshot_count(@props['snapshot'])
+
+        hardware = config[:hardware]
+        result['processor_count'] = hardware[:numCPU].to_i if hardware[:numCPU]
+        result['memory_bytes'] = hardware[:memoryMB].to_i * 1024 * 1024 if hardware[:memoryMB]
+        result['disks'] = devices.grep(RbVmomi::VIM::VirtualDisk).sort_by(&:key).each_with_index.map do |disk, index|
+            { 'index' => index, 'virtual_bytes' => (virtual_disk_provisioned_mib(disk) * 1024 * 1024).round, 'format' => 'vmdk' }
+        end
+        result['nics'] = devices.select {|d| d.respond_to?(:macAddress) && d.macAddress }.sort_by(&:key).each_with_index.map do |nic, index|
+            entry = { 'index' => index, 'mac' => nic.macAddress.to_s.downcase }
+            summary = nic.respond_to?(:deviceInfo) && nic.deviceInfo ? nic.deviceInfo.summary.to_s : ''
+            entry['network'] = summary unless summary.empty?
+            entry
+        end
+        result
+    rescue StandardError => e
+        # Partial facts would be misleading; omit them so LayerSentry fails
+        # closed to operator action rather than seeing a false "no vTPM".
+        STDERR.puts "Warning: incomplete VMware security inventory: #{e.class}"
+        {}
+    end
+
+    def vmware_user_snapshot_count(snapshot_info)
+        return 0 if snapshot_info.nil?
+
+        roots = snapshot_info.respond_to?(:rootSnapshotList) ? Array(snapshot_info.rootSnapshotList) : []
+        count = 0
+        stack = roots.dup
+        until stack.empty?
+            node = stack.pop
+            name = node.respond_to?(:name) ? node.name.to_s : ''
+            description = node.respond_to?(:description) ? node.description.to_s : ''
+            own = name.start_with?('OneSwap ') || description == ESXi::Client.default_snapshot_options[:description]
+            count += 1 unless own
+            stack.concat(Array(node.childSnapshotList)) if node.respond_to?(:childSnapshotList)
+        end
+        count
+    end
+
     def dry_run_disk_metadata
         devices = @props['config'][:hardware][:device]
         devices.grep(RbVmomi::VIM::VirtualDisk).sort_by(&:key).map do |disk|
@@ -4485,7 +4555,7 @@ GUESTFISH
                 'source_vm_state' => @props['summary.runtime.powerState'].to_s,
                 'source_disk_bytes' => source_disk_bytes,
                 'disk_count' => disks.length
-            }
+            }.merge(vmware_inventory_compatibility)
             puts JSON.generate(inventory)
             return inventory
         end

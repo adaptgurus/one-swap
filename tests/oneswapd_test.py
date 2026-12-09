@@ -179,5 +179,60 @@ class ApplianceTests(unittest.TestCase):
         self.assertEqual(replacement.get("op-2")["state"], "UNKNOWN")
 
 
+    def test_inventory_passes_through_only_well_typed_security_facts(self):
+        req = {"tenant_id": "tenant-a", "source_connection_id": "vc-prod",
+               "source_platform": "vmware", "source_vm_name": "source-vm-02"}
+        parsed = self.engine._parse_inventory_output(json.dumps({
+            "source_vm_id": "uuid-1", "source_vm_state": "poweredOn", "source_disk_bytes": 2048, "disk_count": 1,
+            "firmware": "uefi", "secure_boot": True, "vtpm": False, "encrypted": False,
+            "snapshot_count": 0, "passthrough_devices": 0, "processor_count": 4, "memory_bytes": 4294967296,
+            "disks": [{"index": 0, "virtual_bytes": 2048, "format": "vmdk"}],
+            "nics": [{"index": 0, "mac": "00:50:56:aa:bb:cc", "network": "VM Network"}],
+        }), req)
+        self.assertIs(parsed["secure_boot"], True)
+        self.assertIs(parsed["vtpm"], False)
+        self.assertEqual(parsed["firmware"], "uefi")
+        self.assertEqual(parsed["nics"][0]["mac"], "00:50:56:aa:bb:cc")
+        self.assertEqual(parsed["disks"][0]["virtual_bytes"], 2048)
+
+        sloppy = self.engine._parse_inventory_output(json.dumps({
+            "source_disk_bytes": 2048, "disk_count": 1, "vtpm": "no", "firmware": "efi-ish",
+            "nics": [{"index": 0, "mac": "not-a-mac"}],
+        }), req)
+        # Non-boolean / unknown values are dropped so the consumer sees UNKNOWN.
+        self.assertNotIn("vtpm", sloppy)
+        self.assertNotIn("firmware", sloppy)
+        self.assertNotIn("nics", sloppy)
+
+        with self.assertRaises(oneswapd.RequestError):
+            self.engine._parse_inventory_output(json.dumps({
+                "source_disk_bytes": 2048, "disk_count": 1, "snapshot_count": -1}), req)
+
+    def test_vmware_delta_commit_requires_confirmed_source_power_off(self):
+        profile = self.install_profile(source="vc-prod", platform="vmware")
+        req = self.base_request(platform="vmware", source="vc-prod", guest_os="linux")
+        req["phase"] = "delta_commit"
+        req["mode"] = "delta"
+        states = iter(["poweredOn"])
+
+        def fake_off(_req, _profile, _env):
+            return next(states) == "poweredoff"
+        self.engine._vmware_source_confirmed_off = fake_off
+        self.engine.profile = lambda _req: profile
+        original_run = oneswapd.subprocess.run
+
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        oneswapd.subprocess.run = lambda *args, **kwargs: Done()
+        try:
+            self.store.create_or_get("op-vmw", req)
+            self.engine._execute("op-vmw", req)
+        finally:
+            oneswapd.subprocess.run = original_run
+        self.assertEqual(self.store.get("op-vmw")["state"], "UNKNOWN")
+
+
 if __name__ == "__main__":
     unittest.main()

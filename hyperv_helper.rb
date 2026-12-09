@@ -230,6 +230,17 @@ module OneSwapHyperV
                     $vhd = Get-VHD -Path $_.Path -ErrorAction Stop
                     [pscustomobject]@{ VirtualSize = [int64]$vhd.Size }
                 })
+                $security = Get-VMSecurity -VM $vm -ErrorAction Stop
+                $firmware = $null
+                if ($vm.Generation -eq 2) { $firmware = Get-VMFirmware -VM $vm -ErrorAction Stop }
+                $checkpoints = @(Get-VMSnapshot -VM $vm -ErrorAction Stop)
+                $dda = @(Get-VMAssignableDevice -VM $vm -ErrorAction SilentlyContinue)
+                $gpup = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue)
+                $vfc = @(Get-VMFibreChannelHba -VM $vm -ErrorAction SilentlyContinue)
+                $nics = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | ForEach-Object {
+                    $vlan = Get-VMNetworkAdapterVlan -VMNetworkAdapter $_ -ErrorAction SilentlyContinue
+                    [pscustomobject]@{ MacAddress = [string]$_.MacAddress; SwitchName = [string]$_.SwitchName; VlanId = if ($vlan -and $vlan.OperationMode -eq 'Access') { [int]$vlan.AccessVlanId } else { 0 } }
+                })
                 [pscustomobject]@{
                     SourceVMId = $vm.VMId.Guid
                     State = [string]$vm.State
@@ -237,6 +248,13 @@ module OneSwapHyperV
                     ProcessorCount = [int]$vm.ProcessorCount
                     MemoryStartupBytes = [int64]$vm.MemoryStartup
                     Disks = $disks
+                    TpmEnabled = [bool]$security.TpmEnabled
+                    Shielded = [bool]$security.Shielded
+                    SecureBoot = if ($firmware) { ([string]$firmware.SecureBoot) -eq 'On' } else { $false }
+                    SecureBootTemplate = if ($firmware) { [string]$firmware.SecureBootTemplate } else { '' }
+                    CheckpointCount = [int]$checkpoints.Count
+                    PassthroughCount = [int]($dda.Count + $gpup.Count + $vfc.Count)
+                    Nics = $nics
                 } | ConvertTo-Json -Depth 5 -Compress
             POWERSHELL
             value = @transport.powershell_json(script, timeout: 300)
@@ -247,14 +265,35 @@ module OneSwapHyperV
                 raise Error, "Hyper-V disk #{index} has invalid virtual size" unless bytes.positive?
                 bytes
             end
+            generation = Integer(value['Generation'])
+            nics = Array(value['Nics']).each_with_index.map do |nic, index|
+                raw = nic['MacAddress'].to_s.strip
+                mac = raw.length == 12 ? raw.scan(/../).join(':').downcase : raw.downcase
+                entry = { 'index' => index, 'mac' => mac, 'network' => nic['SwitchName'].to_s }
+                vlan = Integer(nic['VlanId'] || 0)
+                entry['vlan'] = vlan if vlan.positive?
+                entry
+            end
             {
                 'source_vm_id' => Util.require_text(value['SourceVMId'], 'Hyper-V source VM id'),
                 'source_vm_state' => Util.require_text(value['State'], 'Hyper-V source VM state'),
                 'source_disk_bytes' => source_disk_bytes,
                 'disk_count' => disks.length,
-                'generation' => Integer(value['Generation']),
+                'generation' => generation,
                 'processor_count' => Integer(value['ProcessorCount']),
-                'memory_startup_bytes' => Integer(value['MemoryStartupBytes'])
+                'memory_startup_bytes' => Integer(value['MemoryStartupBytes']),
+                'firmware' => generation == 2 ? 'uefi' : 'bios',
+                'secure_boot' => Util.bool(value['SecureBoot']),
+                'secure_boot_template' => value['SecureBootTemplate'].to_s,
+                'vtpm' => Util.bool(value['TpmEnabled']),
+                'shielded' => Util.bool(value['Shielded']),
+                # Hyper-V has no hypervisor-level VHDX encryption; guest
+                # BitLocker is reported by the LayerSentry guest agent.
+                'encrypted' => false,
+                'snapshot_count' => Integer(value['CheckpointCount']),
+                'passthrough_devices' => Integer(value['PassthroughCount']),
+                'disks' => disks.each_with_index.map {|disk, index| { 'index' => index, 'virtual_bytes' => Integer(disk['VirtualSize']), 'format' => 'vhdx' } },
+                'nics' => nics
             }
         rescue KeyError, ArgumentError, TypeError => e
             raise Error, "incomplete Hyper-V inventory: #{e.message}"

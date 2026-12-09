@@ -42,6 +42,54 @@ class ESXi::VirtualMachine
         @client.shutdown_vm(@id)
     end
 
+    # Cutover-safe source shutdown. A warm (delta) cutover must quiesce the
+    # guest gracefully and prove the VM is powered off before the final
+    # snapshot delta is read. There is deliberately no hard power-off fallback
+    # and the source is never restarted automatically once shutdown starts:
+    # a timeout or missing VMware Tools leaves the operation for explicit
+    # operator reconciliation instead of risking data loss or dual running.
+    GRACEFUL_SHUTDOWN_TIMEOUT = Integer(ENV.fetch('ONESWAP_GRACEFUL_SHUTDOWN_TIMEOUT', '900'))
+    GRACEFUL_SHUTDOWN_POLL = 5
+
+    def graceful_shutdown(timeout = GRACEFUL_SHUTDOWN_TIMEOUT, interval = GRACEFUL_SHUTDOWN_POLL)
+        current = state
+        return true if current == STATES[:POWEROFF]
+
+        if current.nil?
+            @logger.error "Unable to read power state of #{@name}; refusing cutover shutdown"
+            return false
+        end
+
+        unless vmwaretools?
+            @logger.error "VMware Tools are not running in #{@name}; refusing a hard power-off for cutover"
+            return false
+        end
+
+        # Prevent ESXi autostart from powering the source back on after the
+        # target exists (no dual running).
+        disable_autostart
+
+        unless @client.shutdown_vm(@id, true)
+            @logger.error "Graceful guest shutdown request for #{@name} was rejected"
+            return false
+        end
+
+        deadline = Time.now + timeout
+        loop do
+            current = state
+            if current == STATES[:POWEROFF]
+                @logger.warn "VM #{@name} is powered off after graceful shutdown"
+                return true
+            end
+            if Time.now >= deadline
+                @logger.error "VM #{@name} did not power off within #{timeout}s (state=#{current.inspect}); " \
+                              'not forcing power-off and not restarting the source'
+                return false
+            end
+            sleep interval
+        end
+    end
+
     def start
         @client.start_vm(@id)
     end
@@ -213,9 +261,15 @@ class ESXi::VirtualMachine
         @clone_dir = state['clone_dir'] || @clone_dir
 
         t0 = Time.now
-        @logger.warn "Shutting down VM #{@name}. Downtime begins"
-        if !shutdown
-            message = "failed to shut down VM #{@name}"
+        @logger.warn "Gracefully shutting down VM #{@name}. Downtime begins"
+        if !graceful_shutdown
+            message = "VM #{@name} is not confirmed powered off after graceful shutdown; " \
+                      'final delta not read, source not restarted, operator reconciliation required'
+            live_storage_transfer_cleanup(transfer_dir, message)
+            return false
+        end
+        unless poweroff?
+            message = "VM #{@name} power state changed after shutdown; refusing to read the final delta"
             live_storage_transfer_cleanup(transfer_dir, message)
             return false
         end
