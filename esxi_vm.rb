@@ -110,6 +110,13 @@ class ESXi::VirtualMachine
         puts "Starting delta prepare for VM #{@name}."
         puts 'Running delta prepare prechecks...'
         return false unless live_storage_transfer_precheck
+        # The final delta is integrity-checked against an ESXi-side SHA-256
+        # after the source is shut down. Refuse now, while the source still
+        # runs, if the host cannot produce that hash.
+        unless @client.remote_sha256_available?
+            @logger.error "ESXi host cannot compute SHA-256 (sha256sum missing); delta cutover integrity cannot be verified"
+            return false
+        end
         puts 'Delta prepare prechecks completed.'
 
         transfer_dir = live2kvm_transfer_dir(target_dir)
@@ -283,16 +290,31 @@ class ESXi::VirtualMachine
             disk = disk_data['active_snapshot_descriptor']
             snapshot_extent = disk_data['active_snapshot_extent']
 
-            # copy vmdk metadata + bits
+            # copy vmdk metadata + bits, then verify each transferred file
+            # against the ESXi-side SHA-256 before anything is applied. The
+            # source is already off: a mismatch fails closed for operator
+            # reconciliation (no restart, no apply of unverified bytes).
             [disk, snapshot_extent].each do |file|
                 source = storage_path(file)
 
-                next if @client.pull_files(source, transfer_dir)
+                unless @client.pull_files(source, transfer_dir)
+                    message = "failed vmdk file #{disk} transfer"
+                    live_storage_transfer_cleanup(transfer_dir, message)
+                    return false
+                end
 
-                message = "failed vmdk file #{disk} transfer"
-                live_storage_transfer_cleanup(transfer_dir, message)
-                return false
+                expected = @client.remote_sha256(source)
+                local = File.join(transfer_dir, File.basename(file))
+                actual = File.file?(local) ? Digest::SHA256.file(local).hexdigest : nil
+                if expected.nil? || actual.nil? || expected != actual
+                    message = "final delta integrity check failed for #{file} (expected #{expected.inspect}, got #{actual.inspect}); " \
+                              'nothing applied, source not restarted, operator reconciliation required'
+                    live_storage_transfer_cleanup(transfer_dir, message)
+                    return false
+                end
+                (state['delta_manifest'] ||= []) << { 'file' => file, 'sha256' => actual, 'bytes' => File.size(local) }
             end
+            write_live2kvm_state(target_dir, state)
 
             # apply active snapshot to flat converted disk
             snapshot = "#{transfer_dir}/#{snapshot_extent}"

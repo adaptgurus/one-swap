@@ -3,6 +3,7 @@ require 'logger'
 require 'fileutils'
 require 'tempfile'
 require 'shellwords'
+require 'digest'
 
 module ESXi; end
 
@@ -280,6 +281,27 @@ class ESXi::Client
         message = "Failed to convert Guest OS at #{root_image}"
 
         live_execution(cmd, message)
+    end
+
+    # ESXi-side SHA-256 of a datastore file, used to verify the final delta
+    # transfer before it is applied. Returns nil when unavailable (callers
+    # fail closed).
+    def remote_sha256(path)
+        if !path.start_with?(DATASTORES_PATH) || path =~ /['"`$\\]/
+            @logger.error "Refusing to hash file outside datastore path: #{path}"
+            return nil
+        end
+
+        stdout, _stderr, status = ssh("sha256sum \"#{path}\"")
+        return nil unless status
+
+        digest = stdout.lines.last.to_s.split.first.to_s.downcase
+        digest.match?(/\A[0-9a-f]{64}\z/) ? digest : nil
+    end
+
+    def remote_sha256_available?
+        _stdout, _stderr, status = ssh('command -v sha256sum')
+        status
     end
 
     def file_size_bytes(path)
