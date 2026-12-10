@@ -53,6 +53,13 @@ module OneSwapHyperV
             value == true || value.to_s.casecmp('true').zero? || value.to_s.casecmp('yes').zero?
         end
 
+        # Security facts: only a real JSON boolean is a fact. Anything else
+        # (missing, null, string) is nil so the key is omitted and LayerSentry
+        # treats it as UNKNOWN instead of a false "not present".
+        def strict_bool(value)
+            value == true || value == false ? value : nil
+        end
+
         def safe_local_file!(path, label, private: false)
             path = File.expand_path(require_text(path, label))
             raise Error, "#{label} must be an absolute path" unless path.start_with?('/')
@@ -226,7 +233,11 @@ module OneSwapHyperV
                 [Console]::OutputEncoding = [Text.Encoding]::UTF8
                 $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('#{name64}'))
                 $vm = Get-VM -Name $name -ErrorAction Stop
-                $disks = @(Get-VMHardDiskDrive -VM $vm | Sort-Object ControllerNumber,ControllerLocation | ForEach-Object {
+                $drives = @(Get-VMHardDiskDrive -VM $vm | Sort-Object ControllerNumber,ControllerLocation)
+                # Pass-through physical disks have a DiskNumber and no VHD; they
+                # are counted as passthrough devices, never sized as VHDs.
+                $physicalDisks = @($drives | Where-Object { $null -ne $_.DiskNumber -or [string]::IsNullOrEmpty($_.Path) })
+                $disks = @($drives | Where-Object { $null -eq $_.DiskNumber -and -not [string]::IsNullOrEmpty($_.Path) } | ForEach-Object {
                     $vhd = Get-VHD -Path $_.Path -ErrorAction Stop
                     [pscustomobject]@{ VirtualSize = [int64]$vhd.Size }
                 })
@@ -234,13 +245,28 @@ module OneSwapHyperV
                 $firmware = $null
                 if ($vm.Generation -eq 2) { $firmware = Get-VMFirmware -VM $vm -ErrorAction Stop }
                 $checkpoints = @(Get-VMSnapshot -VM $vm -ErrorAction Stop)
-                $dda = @(Get-VMAssignableDevice -VM $vm -ErrorAction SilentlyContinue)
-                $gpup = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue)
-                $vfc = @(Get-VMFibreChannelHba -VM $vm -ErrorAction SilentlyContinue)
+                # A cmdlet absent on this host means that device class is not
+                # supported here (0). Any other failure makes the passthrough
+                # count unknown (omitted), never a firm 0.
+                $passthrough = [int]$physicalDisks.Count
+                foreach ($cmd in @('Get-VMAssignableDevice','Get-VMGpuPartitionAdapter','Get-VMFibreChannelHba')) {
+                    if ($null -eq $passthrough) { break }
+                    if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { continue }
+                    try { $passthrough += @(& $cmd -VM $vm -ErrorAction Stop).Count } catch { $passthrough = $null }
+                }
+                $nicState = @{ Known = $true }
                 $nics = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | ForEach-Object {
-                    $vlan = Get-VMNetworkAdapterVlan -VMNetworkAdapter $_ -ErrorAction SilentlyContinue
-                    [pscustomobject]@{ MacAddress = [string]$_.MacAddress; SwitchName = [string]$_.SwitchName; VlanId = if ($vlan -and $vlan.OperationMode -eq 'Access') { [int]$vlan.AccessVlanId } else { 0 } }
+                    $vlanId = 0
+                    try {
+                        $vlan = Get-VMNetworkAdapterVlan -VMNetworkAdapter $_ -ErrorAction Stop
+                        $mode = [string]$vlan.OperationMode
+                        if ($mode -eq 'Access') { $vlanId = [int]$vlan.AccessVlanId }
+                        elseif ($mode -ne 'Untagged') { $nicState.Known = $false }
+                    } catch { $nicState.Known = $false }
+                    [pscustomobject]@{ MacAddress = [string]$_.MacAddress; SwitchName = [string]$_.SwitchName; VlanId = $vlanId }
                 })
+                $encryptState = $null
+                if ($security.PSObject.Properties.Name -contains 'EncryptStateAndVmMigrationTraffic') { $encryptState = [bool]$security.EncryptStateAndVmMigrationTraffic }
                 [pscustomobject]@{
                     SourceVMId = $vm.VMId.Guid
                     State = [string]$vm.State
@@ -248,12 +274,14 @@ module OneSwapHyperV
                     ProcessorCount = [int]$vm.ProcessorCount
                     MemoryStartupBytes = [int64]$vm.MemoryStartup
                     Disks = $disks
-                    TpmEnabled = [bool]$security.TpmEnabled
-                    Shielded = [bool]$security.Shielded
+                    TpmEnabled = if ($null -ne $security.TpmEnabled) { [bool]$security.TpmEnabled } else { $null }
+                    Shielded = if ($null -ne $security.Shielded) { [bool]$security.Shielded } else { $null }
+                    EncryptStateAndVmMigrationTraffic = $encryptState
+                    NicsKnown = [bool]$nicState.Known
                     SecureBoot = if ($firmware) { ([string]$firmware.SecureBoot) -eq 'On' } else { $false }
                     SecureBootTemplate = if ($firmware) { [string]$firmware.SecureBootTemplate } else { '' }
                     CheckpointCount = [int]$checkpoints.Count
-                    PassthroughCount = [int]($dda.Count + $gpup.Count + $vfc.Count)
+                    PassthroughCount = $passthrough
                     Nics = $nics
                 } | ConvertTo-Json -Depth 5 -Compress
             POWERSHELL
@@ -274,7 +302,21 @@ module OneSwapHyperV
                 entry['vlan'] = vlan if vlan.positive?
                 entry
             end
-            {
+            vtpm = Util.strict_bool(value['TpmEnabled'])
+            shielded = Util.strict_bool(value['Shielded'])
+            encrypt_state = Util.strict_bool(value['EncryptStateAndVmMigrationTraffic'])
+            # Hypervisor-level encryption: shielded VMs and encrypted VM state
+            # are encrypted; only readable false facts prove "not encrypted".
+            # Guest BitLocker is reported separately by the guest agent.
+            encrypted = if shielded == true || encrypt_state == true
+                            true
+                        elsif shielded == false && encrypt_state == false
+                            false
+                        end
+            secure_boot = Util.strict_bool(value['SecureBoot'])
+            passthrough = value['PassthroughCount']
+            passthrough = nil unless passthrough.is_a?(Integer) && passthrough >= 0
+            facts = {
                 'source_vm_id' => Util.require_text(value['SourceVMId'], 'Hyper-V source VM id'),
                 'source_vm_state' => Util.require_text(value['State'], 'Hyper-V source VM state'),
                 'source_disk_bytes' => source_disk_bytes,
@@ -283,18 +325,19 @@ module OneSwapHyperV
                 'processor_count' => Integer(value['ProcessorCount']),
                 'memory_startup_bytes' => Integer(value['MemoryStartupBytes']),
                 'firmware' => generation == 2 ? 'uefi' : 'bios',
-                'secure_boot' => Util.bool(value['SecureBoot']),
+                'secure_boot' => secure_boot,
                 'secure_boot_template' => value['SecureBootTemplate'].to_s,
-                'vtpm' => Util.bool(value['TpmEnabled']),
-                'shielded' => Util.bool(value['Shielded']),
-                # Hyper-V has no hypervisor-level VHDX encryption; guest
-                # BitLocker is reported by the LayerSentry guest agent.
-                'encrypted' => false,
+                'vtpm' => vtpm,
+                'shielded' => shielded,
+                'encrypted' => encrypted,
                 'snapshot_count' => Integer(value['CheckpointCount']),
-                'passthrough_devices' => Integer(value['PassthroughCount']),
+                'passthrough_devices' => passthrough,
                 'disks' => disks.each_with_index.map {|disk, index| { 'index' => index, 'virtual_bytes' => Integer(disk['VirtualSize']), 'format' => 'vhdx' } },
-                'nics' => nics
+                # Trunk/private VLAN modes or unreadable VLAN state make the NIC
+                # mapping unknown: omit it rather than report untagged.
+                'nics' => value['NicsKnown'] == true ? nics : nil
             }
+            facts.reject { |_key, fact| fact.nil? }
         rescue KeyError, ArgumentError, TypeError => e
             raise Error, "incomplete Hyper-V inventory: #{e.message}"
         end

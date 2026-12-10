@@ -37,4 +37,44 @@ class HyperVHelperTest < Minitest::Test
     assert_includes xml, "type='vhdx'"
     assert_includes xml, 'vm&lt;&amp;'
   end
+
+  class FakeTransport
+    def initialize(value); @value = value; end
+    def powershell_json(_script, timeout: 300); @value; end
+  end
+
+  def inventory_value(overrides = {})
+    {
+      'SourceVMId'=>'11111111-1111-1111-1111-111111111111','State'=>'Running','Generation'=>2,
+      'ProcessorCount'=>2,'MemoryStartupBytes'=>1024,'Disks'=>[{'VirtualSize'=>4096}],
+      'TpmEnabled'=>false,'Shielded'=>false,'EncryptStateAndVmMigrationTraffic'=>false,'SecureBoot'=>true,
+      'SecureBootTemplate'=>'MicrosoftWindows','CheckpointCount'=>0,'PassthroughCount'=>0,
+      'NicsKnown'=>true,'Nics'=>[{'MacAddress'=>'00155D000001','SwitchName'=>'sw','VlanId'=>20}]
+    }.merge(overrides)
+  end
+
+  def inventory(overrides = {})
+    OneSwapHyperV::Source.new(FakeTransport.new(inventory_value(overrides))).inventory('vm')
+  end
+
+  # MON C1/C2: undeterminable security facts are omitted (UNKNOWN), never false.
+  def test_inventory_omits_undeterminable_security_facts
+    inv = inventory('TpmEnabled'=>nil,'Shielded'=>'False','SecureBoot'=>nil,'PassthroughCount'=>nil,
+                    'EncryptStateAndVmMigrationTraffic'=>nil)
+    %w[vtpm shielded secure_boot passthrough_devices encrypted].each { |key| refute inv.key?(key), key }
+  end
+
+  def test_inventory_reports_real_booleans_and_encryption
+    inv = inventory
+    assert_equal false, inv['vtpm']
+    assert_equal false, inv['encrypted']
+    assert_equal 0, inv['passthrough_devices']
+    assert_equal 20, inv['nics'].first['vlan']
+    assert_equal true, inventory('Shielded'=>true)['encrypted']
+    assert_equal true, inventory('EncryptStateAndVmMigrationTraffic'=>true)['encrypted']
+  end
+
+  def test_inventory_omits_nics_for_trunk_or_unreadable_vlan
+    refute inventory('NicsKnown'=>false).key?('nics')
+  end
 end

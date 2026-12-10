@@ -56,4 +56,13 @@ class HyperVImportRecoveryTest < Minitest::Test
     refute_equal first_disk0, second_disk0
     assert_match(/disk-0\z/, first_disk0)
   end
+
+  # MON #12: recovery binds marked objects to the converter's own identity.
+  def test_marked_object_must_be_owned_by_converter_identity
+    coordinator = OneSwapHyperV::HotCoordinator.allocate
+    coordinator.instance_variable_set(:@converter_owner_uids, [42])
+    assert coordinator.send(:owned_by_converter?, {'UID' => '42'})
+    refute coordinator.send(:owned_by_converter?, {'UID' => '7'})
+    refute coordinator.send(:owned_by_converter?, {'UID' => nil})
+  end
 end

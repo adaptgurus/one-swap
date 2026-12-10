@@ -337,6 +337,9 @@ module OneSwapHyperV
             pool.each_with_object([]) do |image, matches|
                 next unless marker_value(image, 'LAYERSENTRY_OPERATION_ID').to_s == @operation_id.to_s
                 next unless marker_value(image, 'LAYERSENTRY_DISK_INDEX').to_s == index.to_s
+                # A tenant-writable marker alone is not ownership: the object
+                # must also be owned by an identity this converter allocates as.
+                next unless owned_by_converter?(image)
                 matches << image
             end
         end
@@ -349,6 +352,7 @@ module OneSwapHyperV
             pool.each_with_object([]) do |template, matches|
                 next unless marker_value(template, 'LAYERSENTRY_OPERATION_ID').to_s == @operation_id.to_s
                 next unless marker_value(template, 'LAYERSENTRY_SOURCE_PLATFORM').to_s.casecmp('HYPERV').zero?
+                next unless owned_by_converter?(template)
                 matches << template
             end
         end
@@ -379,6 +383,29 @@ module OneSwapHyperV
             raise Error, "OpenNebula Template #{template.id} operation marker mismatch" unless marker_value(template, 'LAYERSENTRY_OPERATION_ID').to_s == @operation_id.to_s
             raise Error, "OpenNebula Template #{template.id} source VM marker mismatch" unless marker_value(template, 'LAYERSENTRY_SOURCE_VM_ID').to_s.casecmp(state['source_vm_id'].to_s).zero?
             true
+        end
+
+        # UIDs this run may legitimately have created objects as: the session
+        # identity, and the configured chown target when one is resolved.
+        def converter_owner_uids
+            @converter_owner_uids ||= begin
+                client = @helper.instance_variable_get(:@client)
+                user = OpenNebula::User.new_with_id(-1, client)
+                rc = user.info
+                raise Error, "unable to resolve the OpenNebula session identity: #{rc.message}" if OpenNebula.is_error?(rc)
+                uids = [Integer(user.id)]
+                if @helper.respond_to?(:resolve_one_ownership, true)
+                    uid, = @helper.send(:resolve_one_ownership)
+                    uids << Integer(uid) if uid.to_i >= 0
+                end
+                uids.uniq
+            end
+        end
+
+        def owned_by_converter?(object)
+            converter_owner_uids.include?(Integer(object['UID']))
+        rescue ArgumentError, TypeError
+            false
         end
 
         def marker_value(object, key)
