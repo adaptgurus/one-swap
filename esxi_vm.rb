@@ -80,6 +80,12 @@ class ESXi::VirtualMachine
             @logger.error "ESXi did not acknowledge autostart disable for #{@name}; refusing cutover"
             return false
         end
+        # The exit code alone is not proof: read the host autostart sequence
+        # back and refuse unless this VM is provably not autostarted.
+        unless @client.vm_autostart_disabled?(@id) == true
+            @logger.error "ESXi autostart for #{@name} is not proven disabled after update; refusing cutover"
+            return false
+        end
 
         return poweroff? if current == STATES[:POWEROFF]
 
@@ -145,6 +151,8 @@ class ESXi::VirtualMachine
 
         results_dir = live2kvm_results_dir(target_dir)
         FileUtils.rm_r(results_dir) if Dir.exist?(results_dir)
+        # The applied-delta manifest belongs to exactly one run.
+        FileUtils.rm_f("#{results_dir}.manifest.json")
         puts 'Previous delta work directories cleaned.'
 
         puts "Creating premigrate snapshot for VM #{@name}..."
@@ -161,6 +169,13 @@ class ESXi::VirtualMachine
             return false
         end
         puts "Snapshot created in #{format_elapsed(Time.now - t0)}."
+        # Ownership of the staged-delta snapshot is its recorded ID (plus the
+        # exact OneSwap description), never a name prefix.
+        snapshot_id = owned_snapshot_id(snapshot_name)
+        unless snapshot_id
+            @logger.error 'Created snapshot could not be resolved to a unique OneSwap-owned ID; refusing to continue'
+            return false
+        end
 
         FileUtils.mkdir_p(transfer_dir) unless Dir.exist?(transfer_dir)
         if !@client.create_dir(@clone_dir)
@@ -224,6 +239,14 @@ class ESXi::VirtualMachine
             return false
         end
         base_transfer_seconds = Time.now - t0
+        # The baseline clone is static (the parent of the OneSwap snapshot);
+        # every transferred file must match its ESXi-side SHA-256 and size
+        # before it is converted. Baseline integrity is no longer assumed.
+        base_manifest = verified_base_transfer(transfer_dir)
+        unless base_manifest
+            live_storage_transfer_cleanup(transfer_dir, 'baseline transfer integrity verification failed')
+            return false
+        end
         base_transfer_bytes = local_tree_size(transfer_dir)
         base_transfer_mib_s = mib_per_second(base_transfer_bytes, base_transfer_seconds)
         puts "Transferred base disk files in #{format_elapsed(base_transfer_seconds)}."
@@ -265,6 +288,10 @@ class ESXi::VirtualMachine
             'vm_storage_path' => @vm_storage,
             'datastore_path' => "#{ESXi::Client::DATASTORES_PATH}/#{@datastore}",
             'snapshot_name' => snapshot_name,
+            'snapshot_id' => snapshot_id,
+            'phase' => 'PREPARED',
+            'sync_round' => 0,
+            'base_manifest' => base_manifest,
             'transfer_dir' => transfer_dir,
             'convert_dir' => convert_dir,
             'results_dir' => results_dir,
@@ -354,10 +381,17 @@ class ESXi::VirtualMachine
         # write. A crash or failed apply leaves the marker and all files in
         # place; the next commit refuses automatic replay. This is not a
         # mid-apply resume protocol.
+        # Phases recorded in the marker (fsynced before each step):
+        # APPLYING -> MORPHING -> PUBLISHED. Any marker blocks automatic
+        # re-run of commit, prepare, sync and cleanup: sesparse apply and
+        # virt-v2v-in-place are never replayed onto a possibly partly
+        # modified base (operator reconciliation only).
+        marker_record = {'schema' => 2, 'phase' => 'APPLYING', 'vm_id' => @id, 'vm_storage_path' => @vm_storage,
+                         'snapshot_name' => state['snapshot_name'], 'snapshot_id' => state['snapshot_id'],
+                         'sync_round' => state['sync_round'].to_i, 'files' => manifest}
         begin
             File.open(marker, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |f|
-                f.write(JSON.generate({'schema' => 1, 'vm_id' => @id, 'vm_storage_path' => @vm_storage,
-                                       'snapshot_name' => state['snapshot_name'], 'files' => manifest}))
+                f.write(JSON.generate(marker_record))
                 f.flush
                 f.fsync
             end
@@ -377,6 +411,12 @@ class ESXi::VirtualMachine
                 @logger.error "Final delta apply failed or is uncertain for #{snapshot}; preserving marker and state"
                 return false
             end
+        end
+
+        marker_record['phase'] = 'MORPHING'
+        unless write_json_durable(marker, marker_record)
+            @logger.error 'Unable to record MORPHING phase; preserving marker for reconciliation'
+            return false
         end
 
         converted_disks = state['disks'].map { |disk| File.basename(disk['converted_raw_base_path']) }
@@ -409,6 +449,16 @@ class ESXi::VirtualMachine
             return false
         end
         FileUtils.mv(convert_dir, results_dir)
+        # Durable evidence of exactly which verified delta bytes were applied,
+        # kept beside (not inside) the published disk directory, which is
+        # imported file-by-file.
+        marker_record['phase'] = 'PUBLISHED'
+        marker_record['results_dir'] = results_dir
+        unless write_json_durable("#{results_dir}.manifest.json", marker_record) &&
+               write_json_durable(marker, marker_record)
+            @logger.error 'Unable to persist the final delta manifest; retaining marker for reconciliation'
+            return false
+        end
         write_live2kvm_metrics(target_dir, {
                                    'delta_os_morph_seconds' => os_morph_seconds,
                                    'delta_os_morph_disks_tried' => os_morph_disks_tried
@@ -724,6 +774,80 @@ class ESXi::VirtualMachine
         false
     end
 
+    # Resolve a freshly created, uniquely named snapshot to its ID and prove
+    # it carries the exact OneSwap description.
+    def owned_snapshot_id(snapshot_name)
+        matches = @client.snapshots(@id).select { |snap| snap[:name].to_s == snapshot_name.to_s }
+        return nil unless matches.length == 1 && oneswap_snapshot?(matches.first)
+
+        matches.first[:id]
+    end
+
+    # The recorded snapshot ID must still carry the recorded name and the
+    # OneSwap description. nil: no such snapshot (already removed);
+    # :mismatch: the ID now belongs to something else. Legacy states without
+    # an ID fall back to the exact unique name plus description.
+    def recorded_owned_snapshot_id(state)
+        snapshots = @client.snapshots(@id)
+        recorded = state['snapshot_id'].to_s
+        if recorded.empty?
+            matches = snapshots.select { |snap| snap[:name].to_s == state['snapshot_name'].to_s }
+            return nil if matches.empty?
+            return :mismatch unless matches.length == 1 && oneswap_snapshot?(matches.first)
+
+            return matches.first[:id]
+        end
+        snap = snapshots.find { |candidate| candidate[:id].to_s == recorded }
+        return nil unless snap
+        return :mismatch unless snap[:name].to_s == state['snapshot_name'].to_s && oneswap_snapshot?(snap)
+
+        snap[:id]
+    end
+
+    def verified_base_transfer(transfer_dir)
+        manifest = []
+        Dir.children(transfer_dir).sort.each do |name|
+            next if name == 'convert'
+
+            path = File.join(transfer_dir, name)
+            info = File.lstat(path)
+            return nil unless info.file? && !info.symlink? && name.match?(/\A[A-Za-z0-9_.-]+\z/)
+
+            remote = "#{@clone_dir}/#{name}"
+            expected = @client.delta_file_sha256(remote)
+            size = @client.file_size_bytes(remote)
+            unless expected && size == info.size && Digest::SHA256.file(path).hexdigest == expected
+                @logger.error "Baseline transfer verification failed for #{name}"
+                return nil
+            end
+            manifest << {'name' => name, 'bytes' => info.size, 'sha256' => expected}
+        end
+        manifest.empty? ? nil : manifest
+    rescue StandardError => e
+        @logger.error "Baseline transfer verification error: #{e.class}"
+        nil
+    end
+
+    def write_json_durable(path, value)
+        dir = File.dirname(path)
+        return false if File.symlink?(path)
+
+        Tempfile.create(['.oneswap-', '.json'], dir) do |file|
+            file.write(JSON.generate(value))
+            file.flush
+            file.fsync
+            tmp_path = file.path
+            file.close
+            File.chmod(0o600, tmp_path)
+            File.rename(tmp_path, path)
+            File.open(dir, File::RDONLY) { |directory| directory.fsync }
+        end
+        true
+    rescue StandardError => e
+        @logger.error "Durable record write failed: #{e.class}"
+        false
+    end
+
     def live2kvm_transfer_dir(target_dir)
         "#{target_dir}/esxi_client-#{@name}"
     end
@@ -811,7 +935,11 @@ class ESXi::VirtualMachine
         end
 
         puts "Removing VMware snapshot #{snapshot_name}..."
-        snapshot_id = @client.snapshot_id_by_name(@id, snapshot_name)
+        snapshot_id = recorded_owned_snapshot_id(state)
+        if snapshot_id == :mismatch
+            puts "Warning: recorded snapshot #{state['snapshot_id']} is not the OneSwap-owned snapshot #{snapshot_name}; not removing it."
+            return false
+        end
         if snapshot_id.nil?
             puts "Warning: VMware snapshot #{snapshot_name} was not found; continuing cleanup."
             return true
@@ -856,8 +984,9 @@ class ESXi::VirtualMachine
     end
 
     def oneswap_snapshot?(snapshot)
-        snapshot[:description].to_s == ESXi::Client.default_snapshot_options[:description] ||
-            snapshot[:name].to_s.start_with?('OneSwap ')
+        # Exact OneSwap description only; a user snapshot merely named
+        # "OneSwap ..." is never treated as OneSwap-owned.
+        snapshot[:description].to_s == ESXi::Client.default_snapshot_options[:description]
     end
 
     def verify_vmx_base_disks(state, state_file)

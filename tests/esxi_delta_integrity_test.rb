@@ -3,6 +3,7 @@ require 'tmpdir'
 require 'digest'
 require 'logger'
 require 'shellwords'
+require 'json'
 require_relative '../esxi_vm'
 
 class ESXiDeltaIntegrityTest < Minitest::Test
@@ -118,6 +119,69 @@ class ESXiDeltaIntegrityTest < Minitest::Test
             assert instance.send(:write_live2kvm_state, dir, {'vm_id' => 7, 'delta' => 12})
             assert_equal({'vm_id' => 7, 'delta' => 12}, instance.live2kvm_state(dir))
         end
+    end
+
+    # PM-C3: a failed or unconfirmed graceful shutdown never reads the delta.
+    def test_commit_never_pulls_when_shutdown_not_confirmed
+        Dir.mktmpdir do |dir|
+            remote = Remote.new
+            remote.define_singleton_method(:delta_sha256_available?) { true }
+            instance = vm(remote)
+            transfer = File.join(dir, 'esxi_client-vm1')
+            Dir.mkdir(transfer, 0o700)
+            assert instance.send(:write_live2kvm_state, dir, {'transfer_dir' => transfer, 'disks' => []})
+            instance.define_singleton_method(:prepared_delta_binding?) { |_d, _s| true }
+            instance.define_singleton_method(:final_delta_file_plan) { |_s| ['disk-000001.vmdk'] }
+            instance.define_singleton_method(:graceful_shutdown) { |*_a| false }
+            refute instance.live2kvm_commit(dir)
+            assert_equal 0, remote.copies
+        end
+    end
+
+    # R2-C8: any apply marker phase blocks automatic re-run.
+    def test_apply_marker_phases_block_rerun
+        %w[APPLYING MORPHING PUBLISHED].each do |phase|
+            Dir.mktmpdir do |dir|
+                remote = Remote.new
+                instance = vm(remote)
+                transfer = File.join(dir, 'esxi_client-vm1')
+                Dir.mkdir(transfer, 0o700)
+                assert instance.send(:write_live2kvm_state, dir, {'transfer_dir' => transfer, 'disks' => []})
+                File.write(File.join(transfer, 'oneswap-final-delta-apply.json'), JSON.generate({'phase' => phase}))
+                instance.define_singleton_method(:prepared_delta_binding?) { |_d, _s| true }
+                instance.define_singleton_method(:graceful_shutdown) { |*_a| raise 'must not shut down' }
+                refute instance.live2kvm_commit(dir)
+                assert_equal 0, remote.copies
+            end
+        end
+    end
+
+    def test_baseline_transfer_requires_matching_remote_digest
+        Dir.mktmpdir do |dir|
+            remote = Remote.new
+            instance = vm(remote)
+            instance.instance_variable_set(:@clone_dir, '/vmfs/volumes/datastore/vm1/vmkfstools_output')
+            File.binwrite(File.join(dir, 'disk-flat.vmdk'), remote.bytes)
+            manifest = instance.send(:verified_base_transfer, dir)
+            assert_equal Digest::SHA256.hexdigest(remote.bytes), manifest.first.fetch('sha256')
+            File.binwrite(File.join(dir, 'disk-flat.vmdk'), 'tampered!!!!!')
+            assert_nil instance.send(:verified_base_transfer, dir)
+        end
+    end
+
+    def test_snapshot_ownership_is_recorded_id_and_exact_description
+        remote = Remote.new
+        own = ESXi::Client.default_snapshot_options[:description]
+        remote.define_singleton_method(:snapshots) do |_id|
+            [{:id => '5', :name => 'OneSwap user', :description => 'user'},
+             {:id => '9', :name => 'LayerSentry OneSwap x', :description => own}]
+        end
+        instance = vm(remote)
+        assert_equal '9', instance.send(:owned_snapshot_id, 'LayerSentry OneSwap x')
+        assert_nil instance.send(:owned_snapshot_id, 'OneSwap user')
+        assert_equal :mismatch, instance.send(:recorded_owned_snapshot_id, {'snapshot_id' => '5', 'snapshot_name' => 'OneSwap user'})
+        assert_equal '9', instance.send(:recorded_owned_snapshot_id, {'snapshot_id' => '9', 'snapshot_name' => 'LayerSentry OneSwap x'})
+        refute instance.send(:oneswap_snapshot?, {:name => 'OneSwap anything', :description => 'user'})
     end
 
     def test_canonical_datastore_path_only

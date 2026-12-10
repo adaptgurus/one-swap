@@ -7,11 +7,12 @@ require_relative '../esxi_vm'
 class FakeESXiClient
     attr_reader :calls
 
-    def initialize(states, tools: true, shutdown_ok: true, autostart_ok: true)
+    def initialize(states, tools: true, shutdown_ok: true, autostart_ok: true, autostart_readback: true)
         @states = states
         @tools = tools
         @shutdown_ok = shutdown_ok
         @autostart_ok = autostart_ok
+        @autostart_readback = autostart_readback
         @calls = []
     end
 
@@ -32,6 +33,11 @@ class FakeESXiClient
     def disable_vm_autostart(_id)
         @calls << :disable_autostart
         @autostart_ok
+    end
+
+    def vm_autostart_disabled?(_id)
+        @calls << :autostart_readback
+        @autostart_readback
     end
 
     def start_vm(_id)
@@ -73,6 +79,44 @@ class ESXiGracefulCutoverTest < Minitest::Test
         client = FakeESXiClient.new(['Powered off'])
         assert vm_with(client).graceful_shutdown(5, 0)
         refute_includes client.calls, :graceful_shutdown
+    end
+
+    def test_autostart_still_enabled_after_update_refuses
+        [false, nil].each do |readback|
+            client = FakeESXiClient.new(['Powered on'], autostart_readback: readback)
+            refute vm_with(client).graceful_shutdown(5, 0)
+            assert_includes client.calls, :autostart_readback
+            refute_includes client.calls, :graceful_shutdown
+        end
+        client = FakeESXiClient.new(['Powered off'], autostart_readback: false)
+        refute vm_with(client).graceful_shutdown(5, 0)
+    end
+
+    def test_rejected_shutdown_request_returns_false
+        client = FakeESXiClient.new(['Powered on'], shutdown_ok: false)
+        refute vm_with(client).graceful_shutdown(5, 0)
+        refute_includes client.calls, :hard_power_off
+        refute_includes client.calls, :start
+    end
+
+    def test_autostart_sequence_parsing
+        seq = <<~OUT
+            (vim.host.AutoStartManager.AutoPowerInfo) [
+               (vim.host.AutoStartManager.AutoPowerInfo) {
+                  key = 'vim.VirtualMachine:42',
+                  startOrder = 1,
+                  startAction = "PowerOn",
+               },
+               (vim.host.AutoStartManager.AutoPowerInfo) {
+                  key = 'vim.VirtualMachine:420',
+                  startAction = "None",
+               }
+            ]
+        OUT
+        assert_equal false, ESXi::Client.autostart_disabled_in_sequence?(seq, '42')
+        assert_equal true, ESXi::Client.autostart_disabled_in_sequence?(seq, '420')
+        assert_equal true, ESXi::Client.autostart_disabled_in_sequence?(seq, '7')
+        assert_nil ESXi::Client.autostart_disabled_in_sequence?("(vim.host.AutoStartManager.AutoPowerInfo) {\n key = 'vim.VirtualMachine:42',\n}", '42')
     end
 
     def test_unrecognized_state_never_shuts_down

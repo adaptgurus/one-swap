@@ -3,6 +3,8 @@ require 'logger'
 require 'fileutils'
 require 'tempfile'
 require 'shellwords'
+require 'securerandom'
+require 'digest'
 
 module ESXi; end
 
@@ -154,6 +156,30 @@ class ESXi::Client
         actions = "autostartmanager/update_autostartentry #{vm_id} 'none' '0' '0' 'none' '0' 'yes'"
         _, _, ok = host_cmd(actions)
         ok == true
+    end
+
+    # Read back the host autostart sequence and report whether this VM is
+    # proven not to autostart. nil means the sequence could not be read
+    # (callers must fail closed). A VM absent from the sequence, or present
+    # with startAction None, is not autostarted by the host.
+    def vm_autostart_disabled?(vm_id)
+        return nil unless vm_id.to_s.match?(/\A\d+\z/)
+
+        stdout, _stderr, ok = host_cmd('autostartmanager/get_autostartseq')
+        return nil unless ok == true && stdout.is_a?(String)
+
+        self.class.autostart_disabled_in_sequence?(stdout, vm_id)
+    end
+
+    def self.autostart_disabled_in_sequence?(output, vm_id)
+        blocks = output.split(/AutoPowerInfo\)\s*\{/)[1..] || []
+        entry = blocks.find { |block| block =~ /key\s*=\s*'vim\.VirtualMachine:#{Regexp.escape(vm_id.to_s)}'/ }
+        return true if entry.nil?
+
+        action = entry[/startAction\s*=\s*"([^"]*)"/, 1]
+        return nil if action.nil?
+
+        action.casecmp('none').zero?
     end
 
     def vm_state(vm_id)
@@ -358,8 +384,11 @@ class ESXi::Client
         vms
     end
 
+    # Unique per call so the snapshot ID can be resolved unambiguously and
+    # recorded; ownership is the recorded ID plus the exact description, never
+    # a name prefix.
     def self.default_snapshot_name
-        Time.now.strftime('VM Snapshot %-m/%-d/%Y, %-I:%M:%S %p')
+        "LayerSentry OneSwap #{Time.now.utc.strftime('%Y%m%dT%H%M%S')}-#{SecureRandom.hex(4)}"
     end
 
     def self.default_snapshot_options
