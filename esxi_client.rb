@@ -3,6 +3,8 @@ require 'logger'
 require 'fileutils'
 require 'tempfile'
 require 'shellwords'
+require 'securerandom'
+require 'digest'
 
 module ESXi; end
 
@@ -149,8 +151,35 @@ class ESXi::Client
     def disable_vm_autostart(vm_id)
         @logger.info "Disabling autostart for VM #{vm_id}"
 
+        return false unless vm_id.to_s.match?(/\A\d+\z/)
+
         actions = "autostartmanager/update_autostartentry #{vm_id} 'none' '0' '0' 'none' '0' 'yes'"
-        host_cmd(actions)
+        _, _, ok = host_cmd(actions)
+        ok == true
+    end
+
+    # Read back the host autostart sequence and report whether this VM is
+    # proven not to autostart. nil means the sequence could not be read
+    # (callers must fail closed). A VM absent from the sequence, or present
+    # with startAction None, is not autostarted by the host.
+    def vm_autostart_disabled?(vm_id)
+        return nil unless vm_id.to_s.match?(/\A\d+\z/)
+
+        stdout, _stderr, ok = host_cmd('autostartmanager/get_autostartseq')
+        return nil unless ok == true && stdout.is_a?(String)
+
+        self.class.autostart_disabled_in_sequence?(stdout, vm_id)
+    end
+
+    def self.autostart_disabled_in_sequence?(output, vm_id)
+        blocks = output.split(/AutoPowerInfo\)\s*\{/)[1..] || []
+        entry = blocks.find { |block| block =~ /key\s*=\s*'vim\.VirtualMachine:#{Regexp.escape(vm_id.to_s)}'/ }
+        return true if entry.nil?
+
+        action = entry[/startAction\s*=\s*"([^"]*)"/, 1]
+        return nil if action.nil?
+
+        action.casecmp('none').zero?
     end
 
     def vm_state(vm_id)
@@ -282,6 +311,32 @@ class ESXi::Client
         live_execution(cmd, message)
     end
 
+    # Final delta transfer only accepts canonical datastore paths with a
+    # finite shell-safe character set. Refuse unsupported names rather than
+    # interpolate untrusted VMX paths into the legacy SSH/SCP command strings.
+    def self.verifiable_delta_path?(path)
+        return false unless path.is_a?(String) && path.start_with?(DATASTORES_PATH + '/')
+        parts = path.delete_prefix(DATASTORES_PATH + '/').split('/', -1)
+        parts.length >= 2 && parts.all? do |part|
+            part != '.' && part != '..' && part.match?(/\A[A-Za-z0-9_.-]+\z/)
+        end
+    end
+
+    def delta_sha256_available?
+        stdout, _stderr, ok = ssh('command -v sha256sum')
+        ok && !stdout.strip.empty?
+    end
+
+    def delta_file_sha256(path)
+        return nil unless self.class.verifiable_delta_path?(path)
+
+        stdout, _stderr, ok = ssh("sha256sum \"#{path}\"")
+        return nil unless ok
+
+        match = stdout.match(/\A([a-fA-F0-9]{64}) [ *]#{Regexp.escape(path)}\n?\z/)
+        match && match[1].downcase
+    end
+
     def file_size_bytes(path)
         if !path.start_with?(DATASTORES_PATH) || path.include?("'")
             @logger.error "Refusing to read file size outside datastore path: #{path}"
@@ -329,8 +384,11 @@ class ESXi::Client
         vms
     end
 
+    # Unique per call so the snapshot ID can be resolved unambiguously and
+    # recorded; ownership is the recorded ID plus the exact description, never
+    # a name prefix.
     def self.default_snapshot_name
-        Time.now.strftime('VM Snapshot %-m/%-d/%Y, %-I:%M:%S %p')
+        "LayerSentry OneSwap #{Time.now.utc.strftime('%Y%m%dT%H%M%S')}-#{SecureRandom.hex(4)}"
     end
 
     def self.default_snapshot_options

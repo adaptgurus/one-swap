@@ -394,13 +394,73 @@ class Engine:
             "source_disk_bytes": source_disk_bytes,
             "disk_count": disk_count,
         }
-        for key in ("generation", "processor_count", "memory_startup_bytes"):
+        for key in ("generation", "processor_count", "memory_startup_bytes", "memory_bytes",
+                    "snapshot_count", "passthrough_devices"):
             if key in parsed:
                 try:
                     result[key] = int(parsed[key])
                 except (TypeError, ValueError, OverflowError) as exc:
                     raise RequestError(f"source inventory returned invalid {key}", HTTPStatus.BAD_GATEWAY) from exc
+                if result[key] < 0:
+                    raise RequestError(f"source inventory returned negative {key}", HTTPStatus.BAD_GATEWAY)
+        # Security facts are passed through only when they are real booleans;
+        # anything else is dropped so LayerSentry treats it as UNKNOWN.
+        for key in ("secure_boot", "vtpm", "shielded", "encrypted"):
+            if isinstance(parsed.get(key), bool):
+                result[key] = parsed[key]
+        firmware = str(parsed.get("firmware", "")).strip().lower()
+        if firmware in {"bios", "uefi"}:
+            result["firmware"] = firmware
+        template = str(parsed.get("secure_boot_template", "")).strip()
+        if template and len(template) <= 128 and SAFE_VM.match(template):
+            result["secure_boot_template"] = template
+        disks = Engine._inventory_list(parsed.get("disks"), ("index", "virtual_bytes"), ("format",))
+        if disks is not None:
+            result["disks"] = disks
+        nics = Engine._inventory_list(parsed.get("nics"), ("index",), ("mac", "network"), ("vlan",))
+        if nics is not None:
+            for nic in nics:
+                if "mac" in nic and not SAFE_MAC.match(nic["mac"]):
+                    nics = None
+                    break
+            if nics is not None:
+                result["nics"] = nics
         return result
+
+    @staticmethod
+    def _inventory_list(value: Any, required_ints: tuple[str, ...], optional_strs: tuple[str, ...] = (),
+                        optional_ints: tuple[str, ...] = ()) -> list[dict[str, Any]] | None:
+        if not isinstance(value, list) or len(value) > 64:
+            return None
+        items: list[dict[str, Any]] = []
+        for raw in value:
+            if not isinstance(raw, dict):
+                return None
+            item: dict[str, Any] = {}
+            try:
+                for key in required_ints:
+                    if isinstance(raw[key], bool):
+                        return None
+                    item[key] = int(raw[key])
+                    if item[key] < 0:
+                        return None
+                for key in optional_ints:
+                    if key in raw:
+                        if isinstance(raw[key], bool):
+                            return None
+                        item[key] = int(raw[key])
+                        if item[key] < 0 or item[key] > 4094:
+                            return None
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+            for key in optional_strs:
+                text = str(raw.get(key, "")).strip()
+                if text:
+                    if len(text) > 255 or not SAFE_VM.match(text):
+                        return None
+                    item[key] = text
+            items.append(item)
+        return items
 
     def submit(self, operation_id: str, req: dict[str, Any]) -> dict[str, Any]:
         current, created = self.store.create_or_get(operation_id, req)
@@ -436,6 +496,16 @@ class Engine:
                     self.store.set_state(operation_id, state, last_code,
                                          self._cap("".join(all_out)), self._cap("".join(all_err)))
                     return
+            if req["source_platform"] == "vmware" and req["phase"] == "delta_commit":
+                # Parity with Hyper-V verify_source_off: the final delta is
+                # only reported SUCCEEDED when an independent read-only
+                # inventory proves the source VM is powered off. Anything else
+                # is UNKNOWN (never FAILED) because the source may have been
+                # shut down and a target may follow.
+                if not self._vmware_source_confirmed_off(req, profile, env):
+                    self.store.set_state(operation_id, "UNKNOWN", last_code, self._cap("".join(all_out)),
+                                         self._cap("".join(all_err) + "\nsource power-off not confirmed after delta commit"))
+                    return
             self.store.set_state(operation_id, "SUCCEEDED", last_code,
                                  self._cap("".join(all_out)), self._cap("".join(all_err)))
         except subprocess.TimeoutExpired as exc:
@@ -445,6 +515,22 @@ class Engine:
                                  self._cap(timeout_err + "\nexecution timed out after dispatch"))
         except Exception as exc:  # Fail closed; never fabricate a definitive result.
             self.store.set_state(operation_id, "UNKNOWN", None, "", self._cap(str(exc)))
+
+    def _vmware_source_confirmed_off(self, req: dict[str, Any], profile: dict[str, Any], env: dict[str, str]) -> bool:
+        try:
+            completed = subprocess.run(
+                self.build_inventory_command(req, profile),
+                env=env, cwd=self.config.scratch_root, shell=False,
+                capture_output=True, text=True,
+                timeout=min(self.config.execution_timeout_seconds, 900),
+                check=False,
+            )
+            if completed.returncode != 0:
+                return False
+            inventory = self._parse_inventory_output(completed.stdout, req)
+        except (subprocess.TimeoutExpired, RequestError, OSError):
+            return False
+        return str(inventory.get("source_vm_state", "")).strip().lower() == "poweredoff"
 
     def _cap(self, value: str | bytes) -> str:
         if isinstance(value, bytes):
@@ -493,6 +579,10 @@ class Engine:
     def _vmware_command(self, req: dict[str, Any], profile: dict[str, Any]) -> list[str]:
         argv = [self.config.oneswap_binary, "convert", req["source_vm_name"], "--config-file", profile["oneswap_config"]]
         phase = req["phase"]
+        if phase in {"convert", "delta_commit"}:
+            # Objects created by this run carry the LayerSentry operation id so
+            # materialization, recovery and rollback bind to them, not to names.
+            argv.extend(["--layersentry-operation-id", _require_safe_id(req["migration_operation_id"], "migration operation id")])
         if phase == "preflight":
             argv.append("--dry-run")
         elif phase == "delta_prepare":
