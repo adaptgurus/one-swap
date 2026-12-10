@@ -66,4 +66,42 @@ class ESXiDeltaIntegrityTest < Minitest::Test
         assert_equal false, result
         assert_empty applied
     end
+
+    def test_matching_digest_applies_delta_and_records_manifest
+        Dir.mktmpdir do |dir|
+            transfer = File.join(dir, 'transfer')
+            convert = File.join(dir, 'convert')
+            Dir.mkdir(transfer)
+            Dir.mkdir(convert)
+            File.write(File.join(convert, 'disk0.raw'), 'raw')
+            state = {
+                'transfer_dir' => transfer, 'convert_dir' => convert, 'results_dir' => File.join(dir, 'results'),
+                'disks' => [{ 'active_snapshot_descriptor' => 'vm-000001.vmdk', 'active_snapshot_extent' => 'vm-000001-sesparse.vmdk',
+                              'converted_raw_base_path' => File.join(dir, 'base.raw') }]
+            }
+            # The fake writes "delta-bytes:<basename>"; serve the matching digest per file.
+            client = DeltaIntegrityClient.new(transfer, nil)
+            client.define_singleton_method(:remote_sha256) {|path| Digest::SHA256.hexdigest("delta-bytes:#{File.basename(path)}") }
+            client.define_singleton_method(:os_morph) {|*_a| true }
+            vm = ESXi::VirtualMachine.allocate
+            vm.instance_variable_set(:@client, client)
+            vm.instance_variable_set(:@name, 'web-01')
+            vm.instance_variable_set(:@vm_storage, '/vmfs/volumes/ds1/web-01')
+            vm.instance_variable_set(:@logger, Logger.new(nil))
+            vm.define_singleton_method(:read_live2kvm_state) {|_d| state }
+            vm.define_singleton_method(:write_live2kvm_state) {|_d, _s| true }
+            vm.define_singleton_method(:write_live2kvm_metrics) {|_d, _m| true }
+            vm.define_singleton_method(:graceful_shutdown) {|*_a| true }
+            vm.define_singleton_method(:poweroff?) { true }
+            vm.define_singleton_method(:cleanup_snapshot) {|_s| true }
+            vm.define_singleton_method(:verify_vmx_base_disks) {|_s, _f| true }
+            vm.define_singleton_method(:live2kvm_state_file) {|_d| File.join(transfer, 'oneswap-delta-state.yaml') }
+            vm.define_singleton_method(:live_storage_transfer_cleanup) {|*_a| nil }
+            result = vm.live2kvm_commit(dir)
+            refute_equal false, result
+            assert_equal 1, client.applied.length
+            assert_equal 2, state['delta_manifest'].length
+        end
+    end
 end
+

@@ -2337,9 +2337,10 @@ _EOF_"
         stack = roots.dup
         until stack.empty?
             node = stack.pop
-            name = node.respond_to?(:name) ? node.name.to_s : ''
             description = node.respond_to?(:description) ? node.description.to_s : ''
-            own = name.start_with?('OneSwap ') || description == ESXi::Client.default_snapshot_options[:description]
+            # Only OneSwap's own staged-delta snapshot (exact description) is
+            # excluded; a user snapshot merely named "OneSwap ..." still counts.
+            own = description == ESXi::Client.default_snapshot_options[:description]
             count += 1 unless own
             stack.concat(Array(node.childSnapshotList)) if node.respond_to?(:childSnapshotList)
         end

@@ -48,7 +48,12 @@ class ESXi::VirtualMachine
     # and the source is never restarted automatically once shutdown starts:
     # a timeout or missing VMware Tools leaves the operation for explicit
     # operator reconciliation instead of risking data loss or dual running.
-    GRACEFUL_SHUTDOWN_TIMEOUT = Integer(ENV.fetch('ONESWAP_GRACEFUL_SHUTDOWN_TIMEOUT', '900'))
+    GRACEFUL_SHUTDOWN_TIMEOUT = begin
+        value = Integer(ENV.fetch('ONESWAP_GRACEFUL_SHUTDOWN_TIMEOUT', '900'))
+        value.positive? ? value : 900
+    rescue ArgumentError, TypeError
+        900
+    end
     GRACEFUL_SHUTDOWN_POLL = 5
 
     def graceful_shutdown(timeout = GRACEFUL_SHUTDOWN_TIMEOUT, interval = GRACEFUL_SHUTDOWN_POLL)
@@ -66,8 +71,12 @@ class ESXi::VirtualMachine
         end
 
         # Prevent ESXi autostart from powering the source back on after the
-        # target exists (no dual running).
-        disable_autostart
+        # target exists (no dual running). Refuse cutover if it cannot be
+        # disabled.
+        unless disable_autostart
+            @logger.error "Could not disable ESXi autostart for #{@name}; refusing cutover shutdown"
+            return false
+        end
 
         unless @client.shutdown_vm(@id, true)
             @logger.error "Graceful guest shutdown request for #{@name} was rejected"
@@ -272,12 +281,12 @@ class ESXi::VirtualMachine
         if !graceful_shutdown
             message = "VM #{@name} is not confirmed powered off after graceful shutdown; " \
                       'final delta not read, source not restarted, operator reconciliation required'
-            live_storage_transfer_cleanup(transfer_dir, message)
+            preserve_for_reconciliation(transfer_dir, message)
             return false
         end
         unless poweroff?
             message = "VM #{@name} power state changed after shutdown; refusing to read the final delta"
-            live_storage_transfer_cleanup(transfer_dir, message)
+            preserve_for_reconciliation(transfer_dir, message)
             return false
         end
 
@@ -299,7 +308,7 @@ class ESXi::VirtualMachine
 
                 unless @client.pull_files(source, transfer_dir)
                     message = "failed vmdk file #{disk} transfer"
-                    live_storage_transfer_cleanup(transfer_dir, message)
+                    preserve_for_reconciliation(transfer_dir, message)
                     return false
                 end
 
@@ -309,7 +318,7 @@ class ESXi::VirtualMachine
                 if expected.nil? || actual.nil? || expected != actual
                     message = "final delta integrity check failed for #{file} (expected #{expected.inspect}, got #{actual.inspect}); " \
                               'nothing applied, source not restarted, operator reconciliation required'
-                    live_storage_transfer_cleanup(transfer_dir, message)
+                    preserve_for_reconciliation(transfer_dir, message)
                     return false
                 end
                 (state['delta_manifest'] ||= []) << { 'file' => file, 'sha256' => actual, 'bytes' => File.size(local) }
@@ -323,7 +332,7 @@ class ESXi::VirtualMachine
             next if @client.apply_vmdk_snapshot_to_raw(snapshot, parent)
 
             message = "failed applying snapshot #{snapshot} to raw parent disk #{parent}"
-            live_storage_transfer_cleanup(transfer_dir, message)
+            preserve_for_reconciliation(transfer_dir, message)
             return false
         end
 
@@ -348,7 +357,7 @@ class ESXi::VirtualMachine
             end
 
             message = "Failed to morph OS for VM #{@name}"
-            live_storage_transfer_cleanup(transfer_dir, message)
+            preserve_for_reconciliation(transfer_dir, message)
             return false
         end
 
@@ -453,7 +462,10 @@ class ESXi::VirtualMachine
     end
 
     def disable_autostart
-        @client.disable_vm_autostart(@id)
+        result = @client.disable_vm_autostart(@id)
+        # host_cmd returns [stdout, stderr, status]; older callers may get a
+        # bare status.
+        result.is_a?(Array) ? result[2] == true : result == true
     end
 
     def refresh_vmx
@@ -489,6 +501,7 @@ class ESXi::VirtualMachine
 
     def vmwaretools?
         load_summary
+        return false if @summary.nil? || @summary.empty?
 
         # @summary string output is tricky to convert into a Hash
         @summary.include?('toolsStatus = "toolsOk"') &&
@@ -498,7 +511,7 @@ class ESXi::VirtualMachine
     def load_summary
         @summary = @client.vm_summary(@id)
 
-        if @summary.empty?
+        if @summary.nil? || @summary.empty?
             message = "Failed to read VM #{@name} summary"
             @logger.error message
             return
@@ -720,6 +733,15 @@ class ESXi::VirtualMachine
         end
 
         true
+    end
+
+    # Failure after the cutover shutdown has begun: the prepared base disks,
+    # the delta state file and the ESXi clone are the only material for
+    # reconciliation or a retry, so nothing is deleted and the source is not
+    # restarted.
+    def preserve_for_reconciliation(transfer_dir, reason)
+        @logger.error "Cutover stopped: #{reason}. Prepared state preserved at #{transfer_dir} and #{@clone_dir} for operator reconciliation."
+        false
     end
 
     def live_storage_transfer_cleanup(transfer_dir, reason = nil)

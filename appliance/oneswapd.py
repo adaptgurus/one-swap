@@ -439,12 +439,18 @@ class Engine:
             item: dict[str, Any] = {}
             try:
                 for key in required_ints:
+                    if isinstance(raw[key], bool):
+                        return None
                     item[key] = int(raw[key])
                     if item[key] < 0:
                         return None
                 for key in optional_ints:
                     if key in raw:
+                        if isinstance(raw[key], bool):
+                            return None
                         item[key] = int(raw[key])
+                        if item[key] < 0 or item[key] > 4094:
+                            return None
             except (KeyError, TypeError, ValueError, OverflowError):
                 return None
             for key in optional_strs:

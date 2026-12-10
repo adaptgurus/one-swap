@@ -246,5 +246,35 @@ class ApplianceTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--layersentry-operation-id") + 1], "migration-op-001")
 
 
+    def test_vmware_source_off_check_reads_real_inventory_state(self):
+        profile = self.install_profile(source="vc-prod", platform="vmware")
+        req = self.base_request(platform="vmware", source="vc-prod", guest_os="linux")
+        original_run = oneswapd.subprocess.run
+
+        def inventory(state):
+            class Done:
+                returncode = 0
+                stderr = ""
+                stdout = json.dumps({"source_vm_id": "uuid-1", "source_vm_state": state, "source_disk_bytes": 1024, "disk_count": 1})
+            return lambda *args, **kwargs: Done()
+        try:
+            oneswapd.subprocess.run = inventory("poweredOff")
+            self.assertTrue(self.engine._vmware_source_confirmed_off(req, profile, {}))
+            oneswapd.subprocess.run = inventory("poweredOn")
+            self.assertFalse(self.engine._vmware_source_confirmed_off(req, profile, {}))
+        finally:
+            oneswapd.subprocess.run = original_run
+
+    def test_inventory_lists_reject_boolean_and_out_of_range_integers(self):
+        req = {"tenant_id": "tenant-a", "source_connection_id": "vc-prod", "source_platform": "vmware", "source_vm_name": "vm"}
+        parsed = self.engine._parse_inventory_output(json.dumps({
+            "source_disk_bytes": 2048, "disk_count": 1,
+            "disks": [{"index": True, "virtual_bytes": 2048}],
+            "nics": [{"index": 0, "vlan": -5}],
+        }), req)
+        self.assertNotIn("disks", parsed)
+        self.assertNotIn("nics", parsed)
+
+
 if __name__ == "__main__":
     unittest.main()

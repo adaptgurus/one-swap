@@ -7,10 +7,11 @@ require_relative '../esxi_vm'
 class FakeESXiClient
     attr_reader :calls
 
-    def initialize(states, tools: true, shutdown_ok: true)
+    def initialize(states, tools: true, shutdown_ok: true, autostart_ok: true)
         @states = states
         @tools = tools
         @shutdown_ok = shutdown_ok
+        @autostart_ok = autostart_ok
         @calls = []
     end
 
@@ -30,6 +31,7 @@ class FakeESXiClient
 
     def disable_vm_autostart(_id)
         @calls << :disable_autostart
+        ['', '', @autostart_ok]
     end
 
     def start_vm(_id)
@@ -75,5 +77,12 @@ class ESXiGracefulCutoverTest < Minitest::Test
         client = FakeESXiClient.new([nil])
         refute vm_with(client).graceful_shutdown(5, 0)
         refute_includes client.calls, :graceful_shutdown
+    end
+
+    def test_autostart_disable_failure_refuses_cutover
+        client = FakeESXiClient.new(['Powered on'], autostart_ok: false)
+        refute vm_with(client).graceful_shutdown(5, 0)
+        refute_includes client.calls, :graceful_shutdown
+        refute_includes client.calls, :hard_power_off
     end
 end
