@@ -1,4 +1,6 @@
 require 'tempfile'
+require 'digest'
+require 'json'
 require 'time'
 require 'yaml'
 require_relative 'esxi_client'
@@ -48,9 +50,11 @@ class ESXi::VirtualMachine
     # and the source is never restarted automatically once shutdown starts:
     # a timeout or missing VMware Tools leaves the operation for explicit
     # operator reconciliation instead of risking data loss or dual running.
+    # Bounded: a malformed, non-positive or excessive override falls back to
+    # the default instead of raising at load or timing out immediately.
     GRACEFUL_SHUTDOWN_TIMEOUT = begin
-        value = Integer(ENV.fetch('ONESWAP_GRACEFUL_SHUTDOWN_TIMEOUT', '900'))
-        value.positive? ? value : 900
+        value = Integer(ENV.fetch('ONESWAP_GRACEFUL_SHUTDOWN_TIMEOUT', '900'), 10)
+        value.between?(30, 7200) ? value : 900
     rescue ArgumentError, TypeError
         900
     end
@@ -58,39 +62,40 @@ class ESXi::VirtualMachine
 
     def graceful_shutdown(timeout = GRACEFUL_SHUTDOWN_TIMEOUT, interval = GRACEFUL_SHUTDOWN_POLL)
         current = state
-        return true if current == STATES[:POWEROFF]
-
-        if current.nil?
-            @logger.error "Unable to read power state of #{@name}; refusing cutover shutdown"
+        unless [STATES[:RUNNING], STATES[:POWEROFF]].include?(current)
+            @logger.error "Unrecognized source power state for #{@name}; refusing cutover shutdown"
             return false
         end
 
-        unless vmwaretools?
+        if current == STATES[:RUNNING] && !vmwaretools?
             @logger.error "VMware Tools are not running in #{@name}; refusing a hard power-off for cutover"
             return false
         end
 
-        # Prevent ESXi autostart from powering the source back on after the
-        # target exists (no dual running). Refuse cutover if it cannot be
-        # disabled.
-        unless disable_autostart
-            @logger.error "Could not disable ESXi autostart for #{@name}; refusing cutover shutdown"
+        # Do not ignore the provider's result or bypass this step on a retry
+        # where the source is already off. Acknowledged autostart disable is
+        # necessary but is not proof of HA fencing or exclusion of external
+        # source starts; those remain controller-side requirements.
+        unless disable_autostart == true
+            @logger.error "ESXi did not acknowledge autostart disable for #{@name}; refusing cutover"
             return false
         end
+
+        return poweroff? if current == STATES[:POWEROFF]
 
         unless @client.shutdown_vm(@id, true)
             @logger.error "Graceful guest shutdown request for #{@name} was rejected"
             return false
         end
 
-        deadline = Time.now + timeout
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
         loop do
             current = state
             if current == STATES[:POWEROFF]
                 @logger.warn "VM #{@name} is powered off after graceful shutdown"
                 return true
             end
-            if Time.now >= deadline
+            if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
                 @logger.error "VM #{@name} did not power off within #{timeout}s (state=#{current.inspect}); " \
                               'not forcing power-off and not restarting the source'
                 return false
@@ -117,13 +122,19 @@ class ESXi::VirtualMachine
 
     def live2kvm_prepare(target_dir)
         puts "Starting delta prepare for VM #{@name}."
+        marker = File.join(live2kvm_transfer_dir(target_dir), 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous final delta apply exists; refusing destructive re-prepare'
+            return false
+        end
+        unless ESXi::Client.verifiable_delta_path?(@vmx_file) && @client.delta_sha256_available?
+            @logger.error 'Final delta path or SHA-256 capability unavailable; refusing prepare'
+            return false
+        end
         puts 'Running delta prepare prechecks...'
         return false unless live_storage_transfer_precheck
-        # The final delta is integrity-checked against an ESXi-side SHA-256
-        # after the source is shut down. Refuse now, while the source still
-        # runs, if the host cannot produce that hash.
-        unless @client.remote_sha256_available?
-            @logger.error "ESXi host cannot compute SHA-256 (sha256sum missing); delta cutover integrity cannot be verified"
+        unless vmwaretools?
+            @logger.error 'VMware Tools unavailable; cannot prepare a quiesced warm migration with graceful cutover'
             return false
         end
         puts 'Delta prepare prechecks completed.'
@@ -140,10 +151,9 @@ class ESXi::VirtualMachine
         @logger.info "Creating premigrate snapshot for VM #{@name}"
         t0 = Time.now
         snapshot_name = ESXi::Client.default_snapshot_name
-        snapshot_options = ESXi::Client.default_snapshot_options
-        if !vmwaretools?
-            snapshot_options = snapshot_options.merge({ :quiesce => true })
-        end
+        # Tools were checked before prepare. Do not silently downgrade a
+        # rejected quiesced snapshot to a crash-consistent snapshot.
+        snapshot_options = ESXi::Client.default_snapshot_options.merge({ :quiesce => true })
 
         if !create_snapshot(snapshot_name, snapshot_options)
 
@@ -161,13 +171,25 @@ class ESXi::VirtualMachine
 
         puts 'Reading VMX and detecting active disks...'
         t0 = Time.now
-        refresh_vmx # snapshots created new active disks
-        detected_disks = active_disks
+        vmx = refresh_vmx # snapshots created new active disks
+        detected_disks = vmx && self.class.active_vmdks(vmx)
+        if !detected_disks || detected_disks.empty?
+            @logger.error 'Authoritative post-snapshot disk inventory unavailable; refusing to clone'
+            return false
+        end
         puts "Detected #{detected_disks.length} active disk(s) in #{format_elapsed(Time.now - t0)}."
         disks = []
         detected_disks.each do |disk|
+            unless local_vmdk_name?(disk)
+                @logger.error 'Unsupported active snapshot descriptor path; refusing to clone'
+                return false
+            end
             vmdk_data = vmdk_info(disk)
-            parent_disk = vmdk_data['parentFileNameHint']
+            parent_disk = vmdk_data && vmdk_data['parentFileNameHint']
+            unless local_vmdk_name?(parent_disk)
+                @logger.error 'Snapshot parent descriptor missing or unsafe; refusing to clone'
+                return false
+            end
             disk_name = disk.chomp('.vmdk')
             parent_disk_name = parent_disk.chomp('.vmdk')
 
@@ -239,6 +261,7 @@ class ESXi::VirtualMachine
         puts 'Writing prepared delta state...'
         state = {
             'vm_name' => @name,
+            'vm_id' => @id,
             'vm_storage_path' => @vm_storage,
             'datastore_path' => "#{ESXi::Client::DATASTORES_PATH}/#{@datastore}",
             'snapshot_name' => snapshot_name,
@@ -271,72 +294,92 @@ class ESXi::VirtualMachine
         state = read_live2kvm_state(target_dir)
         return false unless state
 
+        # The prepared state must bind this VM and this exact work directory.
+        # A prior apply marker means the raw bases may already have changed:
+        # never replay sesparse against an ambiguous partially applied base.
+        unless prepared_delta_binding?(target_dir, state)
+            @logger.error 'Final delta state is unbound; operator reconciliation required'
+            return false
+        end
         transfer_dir = state['transfer_dir']
         convert_dir = state['convert_dir']
         results_dir = state['results_dir']
-        @clone_dir = state['clone_dir'] || @clone_dir
+        @clone_dir = state['clone_dir']
+        marker = File.join(transfer_dir, 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous prior delta apply; operator reconciliation required'
+            return false
+        end
+        files = final_delta_file_plan(state)
+        unless files && @client.delta_sha256_available?
+            @logger.error 'Final delta paths or remote SHA-256 capability are unavailable; refusing shutdown'
+            return false
+        end
 
         t0 = Time.now
         @logger.warn "Gracefully shutting down VM #{@name}. Downtime begins"
-        if !graceful_shutdown
-            message = "VM #{@name} is not confirmed powered off after graceful shutdown; " \
-                      'final delta not read, source not restarted, operator reconciliation required'
-            preserve_for_reconciliation(transfer_dir, message)
-            return false
-        end
-        unless poweroff?
-            message = "VM #{@name} power state changed after shutdown; refusing to read the final delta"
-            preserve_for_reconciliation(transfer_dir, message)
+        unless graceful_shutdown && poweroff?
+            @logger.error "VM #{@name} is not confirmed powered off; preserving prepared state for reconciliation"
             return false
         end
 
-        # transfer and apply active snapshot vmdk
-        state['disks'].each do |disk_data|
-            # alma9-clone_17-000022.vmdk
-            # alma9-clone --> vm name
-            # _17 --> disk identifier
-            # --> 000022 snapshots
-            disk = disk_data['active_snapshot_descriptor']
-            snapshot_extent = disk_data['active_snapshot_extent']
+        # The snapshot mapping recorded at prepare must still describe the
+        # source VM after shutdown, not an intervening snapshot/reconfiguration.
+        vmx = refresh_vmx
+        expected_disks = state['disks'].map { |disk| disk['active_snapshot_descriptor'] }
+        unless vmx && self.class.active_vmdks(vmx).sort == expected_disks.sort && poweroff?
+            @logger.error 'Source snapshot mapping changed since prepare; preserving state'
+            return false
+        end
 
-            # copy vmdk metadata + bits, then verify each transferred file
-            # against the ESXi-side SHA-256 before anything is applied. The
-            # source is already off: a mismatch fails closed for operator
-            # reconciliation (no restart, no apply of unverified bytes).
-            [disk, snapshot_extent].each do |file|
-                source = storage_path(file)
-
-                unless @client.pull_files(source, transfer_dir)
-                    message = "failed vmdk file #{disk} transfer"
-                    preserve_for_reconciliation(transfer_dir, message)
-                    return false
-                end
-
-                expected = @client.remote_sha256(source)
-                local = File.join(transfer_dir, File.basename(file))
-                actual = File.file?(local) ? Digest::SHA256.file(local).hexdigest : nil
-                if expected.nil? || actual.nil? || expected != actual
-                    message = "final delta integrity check failed for #{file} (expected #{expected.inspect}, got #{actual.inspect}); " \
-                              'nothing applied, source not restarted, operator reconciliation required'
-                    preserve_for_reconciliation(transfer_dir, message)
-                    return false
-                end
-                (state['delta_manifest'] ||= []) << { 'file' => file, 'sha256' => actual, 'bytes' => File.size(local) }
+        # Copy and verify ALL descriptors and extents before modifying any
+        # prepared raw disk. The source hash and size must be stable across
+        # the transfer, and the local file must match both.
+        manifest = []
+        files.each do |file|
+            receipt = verified_final_delta_file(file, transfer_dir)
+            unless receipt
+                @logger.error "Final delta verification failed for #{file}; preserving source and prepared state"
+                return false
             end
-            write_live2kvm_state(target_dir, state)
-
-            # apply active snapshot to flat converted disk
-            snapshot = "#{transfer_dir}/#{snapshot_extent}"
-            parent = disk_data['converted_raw_base_path']
-
-            next if @client.apply_vmdk_snapshot_to_raw(snapshot, parent)
-
-            message = "failed applying snapshot #{snapshot} to raw parent disk #{parent}"
-            preserve_for_reconciliation(transfer_dir, message)
+            manifest << receipt
+        end
+        unless poweroff? && final_delta_manifest_valid?(manifest, transfer_dir) &&
+               final_delta_parent_bindings_valid?(state)
+            @logger.error 'Final delta manifest changed or source is not off; refusing apply'
             return false
         end
 
-        converted_disks = Dir.children(convert_dir)
+        # Durably mark the apply boundary BEFORE its first irreversible raw
+        # write. A crash or failed apply leaves the marker and all files in
+        # place; the next commit refuses automatic replay. This is not a
+        # mid-apply resume protocol.
+        begin
+            File.open(marker, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |f|
+                f.write(JSON.generate({'schema' => 1, 'vm_id' => @id, 'vm_storage_path' => @vm_storage,
+                                       'snapshot_name' => state['snapshot_name'], 'files' => manifest}))
+                f.flush
+                f.fsync
+            end
+            File.open(transfer_dir, File::RDONLY) { |dir| dir.fsync }
+        rescue StandardError => e
+            @logger.error "Unable to persist exclusive final delta apply boundary: #{e.class}"
+            return false
+        end
+
+        state['disks'].each do |disk_data|
+            snapshot = File.join(transfer_dir, disk_data['active_snapshot_extent'])
+            parent = disk_data['converted_raw_base_path']
+            disk_names = [disk_data['active_snapshot_descriptor'], disk_data['active_snapshot_extent']]
+            disk_manifest = manifest.select { |entry| disk_names.include?(entry['name']) }
+            unless poweroff? && disk_manifest.length == 2 && final_delta_manifest_valid?(disk_manifest, transfer_dir) &&
+                   @client.apply_vmdk_snapshot_to_raw(snapshot, parent)
+                @logger.error "Final delta apply failed or is uncertain for #{snapshot}; preserving marker and state"
+                return false
+            end
+        end
+
+        converted_disks = state['disks'].map { |disk| File.basename(disk['converted_raw_base_path']) }
         os_morph_seconds = 0.0
         os_morph_disks_tried = 0
         converted_disks.each do |disk|
@@ -357,10 +400,14 @@ class ESXi::VirtualMachine
             end
 
             message = "Failed to morph OS for VM #{@name}"
-            preserve_for_reconciliation(transfer_dir, message)
+            @logger.error message
             return false
         end
 
+        unless poweroff?
+            @logger.error 'Source power state changed before publishing converted disks; preserving apply marker'
+            return false
+        end
         FileUtils.mv(convert_dir, results_dir)
         write_live2kvm_metrics(target_dir, {
                                    'delta_os_morph_seconds' => os_morph_seconds,
@@ -378,7 +425,8 @@ class ESXi::VirtualMachine
         vmx_verified = verify_vmx_base_disks(state, state_file)
         if !snapshot_removed || !vmx_verified
             snapshot_name = state['snapshot_name']
-            puts "Warning: failed to fully clean up VMware snapshot #{snapshot_name}; prepared state was #{state_file}."
+            @logger.error "Snapshot cleanup unverified for #{snapshot_name}; retaining apply marker and converted disks at #{results_dir}"
+            return false
         end
 
         live_storage_transfer_cleanup(transfer_dir)
@@ -447,6 +495,11 @@ class ESXi::VirtualMachine
 
     def live2kvm_cleanup(target_dir)
         puts "Cleaning prepared delta migration for VM #{@name}"
+        marker = File.join(live2kvm_transfer_dir(target_dir), 'oneswap-final-delta-apply.json')
+        if File.exist?(marker) || File.symlink?(marker)
+            @logger.error 'Ambiguous final delta apply exists; refusing automatic cleanup'
+            return false
+        end
         state = read_live2kvm_state(target_dir)
         if state.nil?
             puts "No prepared delta state found at #{live2kvm_state_file(target_dir)}."
@@ -462,28 +515,23 @@ class ESXi::VirtualMachine
     end
 
     def disable_autostart
-        result = @client.disable_vm_autostart(@id)
-        # host_cmd returns [stdout, stderr, status]; older callers may get a
-        # bare status.
-        result.is_a?(Array) ? result[2] == true : result == true
+        @client.disable_vm_autostart(@id)
     end
 
     def refresh_vmx
         @logger.info "Reading vmx file #{@vmx_file}"
+        # A failed copy must not make an empty or stale VMX authoritative.
+        @vmx = {}
+        vmx = read_vmware_descriptor(@vmx_file)
+        return nil unless vmx && !self.class.active_vmdks(vmx).empty?
 
-        file = Tempfile.create
-        @client.pull_files(@vmx_file, file.path)
-        vmx = ESXi::Client.parse_vmware_file(file.path)
-
-        @logger.debug vmx.to_yaml
         @vmx = vmx
-        vmx
     end
 
     def vmdk_info(fileName)
-        file = Tempfile.create
-        @client.pull_files(storage_path(fileName), file.path)
-        ESXi::Client.parse_vmware_file(file.path)
+        return nil unless local_vmdk_name?(fileName)
+
+        read_vmware_descriptor(storage_path(fileName))
     end
 
     # Output based on vim-cmd vmsvc/power.getstate $vmid
@@ -500,18 +548,17 @@ class ESXi::VirtualMachine
     end
 
     def vmwaretools?
-        load_summary
-        return false if @summary.nil? || @summary.empty?
+        summary = load_summary
 
-        # @summary string output is tricky to convert into a Hash
-        @summary.include?('toolsStatus = "toolsOk"') &&
-        @summary.include?('toolsRunningStatus = "guestToolsRunning"')
+        summary.is_a?(String) &&
+            summary.include?('toolsStatus = "toolsOk"') &&
+            summary.include?('toolsRunningStatus = "guestToolsRunning"')
     end
 
     def load_summary
         @summary = @client.vm_summary(@id)
 
-        if @summary.nil? || @summary.empty?
+        if !@summary.is_a?(String) || @summary.empty?
             message = "Failed to read VM #{@name} summary"
             @logger.error message
             return
@@ -521,7 +568,7 @@ class ESXi::VirtualMachine
     end
 
     def active_disks
-        refresh_vmx if @vmx.empty?
+        return [] if @vmx.empty? && !refresh_vmx
 
         disks = self.class.active_vmdks(@vmx)
         @logger.info("VM #{@name} has the following active disks: #{disks}")
@@ -531,6 +578,151 @@ class ESXi::VirtualMachine
     end
 
     private
+
+    def local_vmdk_name?(name)
+        name.is_a?(String) && name.match?(/\A[A-Za-z0-9_.-]+\.vmdk\z/) &&
+            ESXi::Client.verifiable_delta_path?(storage_path(name))
+    end
+
+    def read_vmware_descriptor(source)
+        return nil unless ESXi::Client.verifiable_delta_path?(source)
+
+        Tempfile.create(['oneswap-descriptor-', '.tmp']) do |file|
+            path = file.path
+            file.close
+            return nil unless @client.pull_files(source, Shellwords.escape(path))
+
+            info = File.lstat(path)
+            return nil unless info.file? && !info.symlink? && info.size.positive? && info.size <= 1024 * 1024
+
+            descriptor = ESXi::Client.parse_vmware_file(path)
+            return descriptor unless descriptor.empty?
+        end
+        nil
+    rescue StandardError => e
+        @logger.error "Unable to read VMware descriptor: #{e.class}"
+        nil
+    end
+
+    def prepared_delta_binding?(target_dir, state)
+        return false unless state.is_a?(Hash) && state['vm_name'] == @name &&
+                            state['vm_id'] == @id &&
+                            state['vm_storage_path'] == @vm_storage &&
+                            state['transfer_dir'] == live2kvm_transfer_dir(target_dir) &&
+                            state['convert_dir'] == File.join(state['transfer_dir'], 'convert') &&
+                            state['results_dir'] == live2kvm_results_dir(target_dir) &&
+                            !File.exist?(state['results_dir']) && !File.symlink?(state['results_dir']) &&
+                            ESXi::Client.verifiable_delta_path?(@vmx_file) &&
+                            state['clone_dir'] == "#{@vm_storage}/vmkfstools_output" &&
+                            state['snapshot_name'].is_a?(String) && !state['snapshot_name'].empty?
+
+        [state['transfer_dir'], state['convert_dir']].all? do |path|
+            info = File.lstat(path)
+            path.match?(/\A\/[A-Za-z0-9_./-]+\z/) && File.expand_path(path) == path &&
+                info.directory? && !info.symlink? && (info.mode & 0o022).zero?
+        end
+    rescue StandardError
+        false
+    end
+
+    def final_delta_file_plan(state)
+        disks = state['disks']
+        return nil unless disks.is_a?(Array) && !disks.empty?
+
+        names = []
+        parents = []
+        disks.each do |disk|
+            return nil unless disk.is_a?(Hash)
+
+            descriptor = disk['active_snapshot_descriptor']
+            extent = disk['active_snapshot_extent']
+            base = disk['parent_base_descriptor']
+            return nil unless [descriptor, extent, base].all? { |name|
+                name.is_a?(String) && name.match?(/\A[A-Za-z0-9_.-]+\.vmdk\z/) &&
+                    ESXi::Client.verifiable_delta_path?(storage_path(name))
+            }
+            return nil unless extent == "#{descriptor.chomp('.vmdk')}-sesparse.vmdk"
+
+            parent = disk['converted_raw_base_path']
+            return nil unless parent == File.join(state['convert_dir'], "#{base.chomp('.vmdk')}.raw")
+
+            info = File.lstat(parent)
+            return nil unless info.file? && !info.symlink? && info.size.positive? && info.nlink == 1
+            names.concat([descriptor, extent])
+            parents << parent
+        end
+        return nil unless names.uniq.length == names.length && parents.uniq.length == parents.length
+        return nil unless Dir.children(state['convert_dir']).sort == parents.map { |path| File.basename(path) }.sort
+
+        names
+    rescue StandardError
+        nil
+    end
+
+    def verified_final_delta_file(name, transfer_dir)
+        source = storage_path(name)
+        return nil unless ESXi::Client.verifiable_delta_path?(source) && poweroff?
+
+        before_hash = @client.delta_file_sha256(source)
+        before_size = @client.file_size_bytes(source)
+        return nil unless before_hash && before_size && before_size.positive?
+
+        Tempfile.create(['.oneswap-delta-', '.part'], transfer_dir) do |part|
+            part_path = part.path
+            part.close
+            return nil unless @client.pull_files(source, Shellwords.escape(part_path))
+
+            info = File.lstat(part_path)
+            return nil unless info.file? && !info.symlink? && info.nlink == 1 && info.size == before_size
+            return nil unless Digest::SHA256.file(part_path).hexdigest == before_hash
+            return nil unless poweroff? && @client.file_size_bytes(source) == before_size &&
+                              @client.delta_file_sha256(source) == before_hash && poweroff?
+
+            # Publish only a fully verified file. Reject pre-existing nonregular
+            # destinations; the directory and operation own the final basename.
+            target = File.join(transfer_dir, name)
+            if File.exist?(target) || File.symlink?(target)
+                previous = File.lstat(target)
+                return nil unless previous.file? && !previous.symlink? && previous.nlink == 1
+            end
+            File.chmod(0o600, part_path)
+            File.open(part_path, File::RDONLY) { |f| f.fsync }
+            File.rename(part_path, target)
+            File.open(transfer_dir, File::RDONLY) { |dir| dir.fsync }
+        end
+        {'name' => name, 'bytes' => before_size, 'sha256' => before_hash}
+    rescue StandardError => e
+        @logger.error "Final delta verification error: #{e.class}"
+        nil
+    end
+
+    def final_delta_parent_bindings_valid?(state)
+        state['disks'].all? do |disk|
+            path = File.join(state['transfer_dir'], disk['active_snapshot_descriptor'])
+            # Descriptors must name the exact prepared base and snapshot extent.
+            # Bound descriptor reads to one MiB; the data extent is separate.
+            next false if File.size(path) > 1024 * 1024
+
+            raw = File.binread(path)
+            parents = raw.scan(/^\s*parentFileNameHint\s*=\s*"([^"\r\n]+)"\s*$/)
+            extents = raw.scan(/^\s*RW\s+\d+\s+SESPARSE\s+"([^"\r\n]+)"\s*$/i)
+            parents == [[disk['parent_base_descriptor']]] &&
+                extents == [[disk['active_snapshot_extent']]]
+        end
+    rescue StandardError
+        false
+    end
+
+    def final_delta_manifest_valid?(manifest, transfer_dir)
+        !manifest.empty? && manifest.all? do |entry|
+            path = File.join(transfer_dir, entry.fetch('name'))
+            info = File.lstat(path)
+            info.file? && !info.symlink? && info.nlink == 1 && info.size == entry.fetch('bytes') &&
+                Digest::SHA256.file(path).hexdigest == entry.fetch('sha256')
+        end
+    rescue StandardError
+        false
+    end
 
     def live2kvm_transfer_dir(target_dir)
         "#{target_dir}/esxi_client-#{@name}"
@@ -549,7 +741,22 @@ class ESXi::VirtualMachine
     end
 
     def write_live2kvm_state(target_dir, state)
-        File.write(live2kvm_state_file(target_dir), state.to_yaml)
+        path = live2kvm_state_file(target_dir)
+        dir = File.dirname(path)
+        info = File.lstat(dir)
+        return false unless info.directory? && !info.symlink? && (info.mode & 0o022).zero?
+        return false if File.symlink?(path)
+
+        # A partially written state must never replace a usable checkpoint.
+        Tempfile.create(['.oneswap-state-', '.yaml'], dir) do |file|
+            file.write(state.to_yaml)
+            file.flush
+            file.fsync
+            tmp_path = file.path
+            file.close
+            File.rename(tmp_path, path)
+            File.open(dir, File::RDONLY) { |directory| directory.fsync }
+        end
         true
     rescue StandardError => e
         @logger.error "Failed to write delta migration state: #{e.message}"
@@ -658,8 +865,18 @@ class ESXi::VirtualMachine
         still_active = []
 
         12.times do |attempt|
-            refresh_vmx
-            active_disks = self.class.active_vmdks(@vmx)
+            vmx = refresh_vmx
+            unless vmx
+                sleep 5 if attempt < 11
+                next
+            end
+            active_disks = self.class.active_vmdks(vmx)
+            expected_bases = state['disks'].to_a.map { |disk| disk['parent_base_descriptor'] }.compact
+            if !expected_bases.empty? && active_disks.sort != expected_bases.sort
+                still_active = active_disks
+                sleep 5 if attempt < 11
+                next
+            end
             still_active = active_disks & snapshot_disks
             still_active += active_disks.select {|disk| snapshot_descriptor?(disk) }
             still_active.uniq!
@@ -733,15 +950,6 @@ class ESXi::VirtualMachine
         end
 
         true
-    end
-
-    # Failure after the cutover shutdown has begun: the prepared base disks,
-    # the delta state file and the ESXi clone are the only material for
-    # reconciliation or a retry, so nothing is deleted and the source is not
-    # restarted.
-    def preserve_for_reconciliation(transfer_dir, reason)
-        @logger.error "Cutover stopped: #{reason}. Prepared state preserved at #{transfer_dir} and #{@clone_dir} for operator reconciliation."
-        false
     end
 
     def live_storage_transfer_cleanup(transfer_dir, reason = nil)

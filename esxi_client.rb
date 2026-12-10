@@ -3,7 +3,6 @@ require 'logger'
 require 'fileutils'
 require 'tempfile'
 require 'shellwords'
-require 'digest'
 
 module ESXi; end
 
@@ -150,8 +149,11 @@ class ESXi::Client
     def disable_vm_autostart(vm_id)
         @logger.info "Disabling autostart for VM #{vm_id}"
 
+        return false unless vm_id.to_s.match?(/\A\d+\z/)
+
         actions = "autostartmanager/update_autostartentry #{vm_id} 'none' '0' '0' 'none' '0' 'yes'"
-        host_cmd(actions)
+        _, _, ok = host_cmd(actions)
+        ok == true
     end
 
     def vm_state(vm_id)
@@ -283,25 +285,30 @@ class ESXi::Client
         live_execution(cmd, message)
     end
 
-    # ESXi-side SHA-256 of a datastore file, used to verify the final delta
-    # transfer before it is applied. Returns nil when unavailable (callers
-    # fail closed).
-    def remote_sha256(path)
-        if !path.start_with?(DATASTORES_PATH) || path =~ /['"`$\\]/
-            @logger.error "Refusing to hash file outside datastore path: #{path}"
-            return nil
+    # Final delta transfer only accepts canonical datastore paths with a
+    # finite shell-safe character set. Refuse unsupported names rather than
+    # interpolate untrusted VMX paths into the legacy SSH/SCP command strings.
+    def self.verifiable_delta_path?(path)
+        return false unless path.is_a?(String) && path.start_with?(DATASTORES_PATH + '/')
+        parts = path.delete_prefix(DATASTORES_PATH + '/').split('/', -1)
+        parts.length >= 2 && parts.all? do |part|
+            part != '.' && part != '..' && part.match?(/\A[A-Za-z0-9_.-]+\z/)
         end
-
-        stdout, _stderr, status = ssh("sha256sum \"#{path}\"")
-        return nil unless status
-
-        digest = stdout.lines.last.to_s.split.first.to_s.downcase
-        digest.match?(/\A[0-9a-f]{64}\z/) ? digest : nil
     end
 
-    def remote_sha256_available?
-        _stdout, _stderr, status = ssh('command -v sha256sum')
-        status
+    def delta_sha256_available?
+        stdout, _stderr, ok = ssh('command -v sha256sum')
+        ok && !stdout.strip.empty?
+    end
+
+    def delta_file_sha256(path)
+        return nil unless self.class.verifiable_delta_path?(path)
+
+        stdout, _stderr, ok = ssh("sha256sum \"#{path}\"")
+        return nil unless ok
+
+        match = stdout.match(/\A([a-fA-F0-9]{64}) [ *]#{Regexp.escape(path)}\n?\z/)
+        match && match[1].downcase
     end
 
     def file_size_bytes(path)
