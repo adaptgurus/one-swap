@@ -2346,6 +2346,25 @@ _EOF_"
         count
     end
 
+    LAYERSENTRY_OPERATION_ID_FORMAT = /\A[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}\z/.freeze
+
+    # Ownership markers for objects created on behalf of a LayerSentry
+    # migration operation (same attribute names as the Hyper-V path). Empty
+    # when no operation id was supplied, preserving standalone OneSwap use.
+    def layersentry_marker(extra = {})
+        operation_id = @options[:layersentry_operation_id]
+        return {} if operation_id.nil?
+
+        unless operation_id.to_s.match?(LAYERSENTRY_OPERATION_ID_FORMAT)
+            raise 'Invalid --layersentry-operation-id'
+        end
+
+        {
+            'LAYERSENTRY_OPERATION_ID' => operation_id.to_s,
+            'LAYERSENTRY_SOURCE_PLATFORM' => 'VMWARE'
+        }.merge(extra)
+    end
+
     def dry_run_disk_metadata
         devices = @props['config'][:hardware][:device]
         devices.grep(RbVmomi::VIM::VirtualDisk).sort_by(&:key).map do |disk|
@@ -3238,7 +3257,7 @@ _EOF_"
                 'TYPE' => guest_info ? 'OS' : 'DATABLOCK',
                 'PATH' => path,
                 'PERSISTENT' => persistent_image
-                            })
+                            }.merge(layersentry_marker('LAYERSENTRY_DISK_INDEX' => i.to_s)))
 
             puts "Allocating image #{i} in OpenNebula"
 
@@ -4481,6 +4500,8 @@ GUESTFISH
 
         print 'Allocating the VM template...'
 
+        marker = layersentry_marker
+        vm_template.add_element('//VMTEMPLATE', marker) unless marker.empty?
         rc = vm_template.allocate(vm_template.to_xml)
 
         if OpenNebula.is_error?(rc)
@@ -4678,6 +4699,8 @@ GUESTFISH
 
         print 'Allocating the VM template...'
 
+        marker = layersentry_marker
+        vm_template.add_element('//VMTEMPLATE', marker) unless marker.empty?
         rc = vm_template.allocate(vm_template.to_xml)
 
         if OpenNebula.is_error?(rc)

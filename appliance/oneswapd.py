@@ -573,6 +573,10 @@ class Engine:
     def _vmware_command(self, req: dict[str, Any], profile: dict[str, Any]) -> list[str]:
         argv = [self.config.oneswap_binary, "convert", req["source_vm_name"], "--config-file", profile["oneswap_config"]]
         phase = req["phase"]
+        if phase in {"convert", "delta_commit"}:
+            # Objects created by this run carry the LayerSentry operation id so
+            # materialization, recovery and rollback bind to them, not to names.
+            argv.extend(["--layersentry-operation-id", _require_safe_id(req["migration_operation_id"], "migration operation id")])
         if phase == "preflight":
             argv.append("--dry-run")
         elif phase == "delta_prepare":

@@ -234,5 +234,17 @@ class ApplianceTests(unittest.TestCase):
         self.assertEqual(self.store.get("op-vmw")["state"], "UNKNOWN")
 
 
+    def test_vmware_creating_phases_stamp_layersentry_operation_marker(self):
+        profile = self.install_profile(source="vc-prod", platform="vmware")
+        for phase, expected in (("convert", True), ("delta_commit", True), ("delta_prepare", False), ("delta_cleanup", False)):
+            req = self.base_request(platform="vmware", source="vc-prod", guest_os="linux")
+            req["phase"] = phase
+            argv = self.engine._vmware_command(req, profile)
+            present = "--layersentry-operation-id" in argv
+            self.assertEqual(present, expected, (phase, argv))
+            if present:
+                self.assertEqual(argv[argv.index("--layersentry-operation-id") + 1], "migration-op-001")
+
+
 if __name__ == "__main__":
     unittest.main()
