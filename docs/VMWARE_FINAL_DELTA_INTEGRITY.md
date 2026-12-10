@@ -21,5 +21,4 @@ build, conversion or live migration has been run for this increment.
 This does not provide a mid-copy or mid-apply resume protocol, source-side
 physical fencing, full baseline-transfer checksum verification, or independent
 guest/application data-integrity proof. Live ESXi SHA-256 availability, sparse
-extent behavior, descriptor format and performance require qualification. The
-existing successful cleanup path remains unchanged.
+extent behavior, descriptor format and performance require qualification. The cutover now requires the ESXi autostart disable command to succeed even on an already-off retry; this is not independent source fencing. Warm prepare requires guest tools and a requested quiesced snapshot, without a silent crash-consistent fallback. Failed or empty descriptor reads are not authoritative. Checkpoint replacement is atomic and fsynced; failed post-apply snapshot/VMX verification retains the apply marker and converted disks for reconciliation.

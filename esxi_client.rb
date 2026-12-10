@@ -149,8 +149,11 @@ class ESXi::Client
     def disable_vm_autostart(vm_id)
         @logger.info "Disabling autostart for VM #{vm_id}"
 
+        return false unless vm_id.to_s.match?(/\A\d+\z/)
+
         actions = "autostartmanager/update_autostartentry #{vm_id} 'none' '0' '0' 'none' '0' 'yes'"
-        host_cmd(actions)
+        _, _, ok = host_cmd(actions)
+        ok == true
     end
 
     def vm_state(vm_id)

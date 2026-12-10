@@ -55,35 +55,40 @@ class ESXi::VirtualMachine
 
     def graceful_shutdown(timeout = GRACEFUL_SHUTDOWN_TIMEOUT, interval = GRACEFUL_SHUTDOWN_POLL)
         current = state
-        return true if current == STATES[:POWEROFF]
-
-        if current.nil?
-            @logger.error "Unable to read power state of #{@name}; refusing cutover shutdown"
+        unless [STATES[:RUNNING], STATES[:POWEROFF]].include?(current)
+            @logger.error "Unrecognized source power state for #{@name}; refusing cutover shutdown"
             return false
         end
 
-        unless vmwaretools?
+        if current == STATES[:RUNNING] && !vmwaretools?
             @logger.error "VMware Tools are not running in #{@name}; refusing a hard power-off for cutover"
             return false
         end
 
-        # Prevent ESXi autostart from powering the source back on after the
-        # target exists (no dual running).
-        disable_autostart
+        # Do not ignore the provider's result or bypass this step on a retry
+        # where the source is already off. Acknowledged autostart disable is
+        # necessary but is not proof of HA fencing or exclusion of external
+        # source starts; those remain controller-side requirements.
+        unless disable_autostart == true
+            @logger.error "ESXi did not acknowledge autostart disable for #{@name}; refusing cutover"
+            return false
+        end
+
+        return poweroff? if current == STATES[:POWEROFF]
 
         unless @client.shutdown_vm(@id, true)
             @logger.error "Graceful guest shutdown request for #{@name} was rejected"
             return false
         end
 
-        deadline = Time.now + timeout
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
         loop do
             current = state
             if current == STATES[:POWEROFF]
                 @logger.warn "VM #{@name} is powered off after graceful shutdown"
                 return true
             end
-            if Time.now >= deadline
+            if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
                 @logger.error "VM #{@name} did not power off within #{timeout}s (state=#{current.inspect}); " \
                               'not forcing power-off and not restarting the source'
                 return false
@@ -121,6 +126,10 @@ class ESXi::VirtualMachine
         end
         puts 'Running delta prepare prechecks...'
         return false unless live_storage_transfer_precheck
+        unless vmwaretools?
+            @logger.error 'VMware Tools unavailable; cannot prepare a quiesced warm migration with graceful cutover'
+            return false
+        end
         puts 'Delta prepare prechecks completed.'
 
         transfer_dir = live2kvm_transfer_dir(target_dir)
@@ -135,10 +144,9 @@ class ESXi::VirtualMachine
         @logger.info "Creating premigrate snapshot for VM #{@name}"
         t0 = Time.now
         snapshot_name = ESXi::Client.default_snapshot_name
-        snapshot_options = ESXi::Client.default_snapshot_options
-        if !vmwaretools?
-            snapshot_options = snapshot_options.merge({ :quiesce => true })
-        end
+        # Tools were checked before prepare. Do not silently downgrade a
+        # rejected quiesced snapshot to a crash-consistent snapshot.
+        snapshot_options = ESXi::Client.default_snapshot_options.merge({ :quiesce => true })
 
         if !create_snapshot(snapshot_name, snapshot_options)
 
@@ -156,13 +164,25 @@ class ESXi::VirtualMachine
 
         puts 'Reading VMX and detecting active disks...'
         t0 = Time.now
-        refresh_vmx # snapshots created new active disks
-        detected_disks = active_disks
+        vmx = refresh_vmx # snapshots created new active disks
+        detected_disks = vmx && self.class.active_vmdks(vmx)
+        if !detected_disks || detected_disks.empty?
+            @logger.error 'Authoritative post-snapshot disk inventory unavailable; refusing to clone'
+            return false
+        end
         puts "Detected #{detected_disks.length} active disk(s) in #{format_elapsed(Time.now - t0)}."
         disks = []
         detected_disks.each do |disk|
+            unless local_vmdk_name?(disk)
+                @logger.error 'Unsupported active snapshot descriptor path; refusing to clone'
+                return false
+            end
             vmdk_data = vmdk_info(disk)
-            parent_disk = vmdk_data['parentFileNameHint']
+            parent_disk = vmdk_data && vmdk_data['parentFileNameHint']
+            unless local_vmdk_name?(parent_disk)
+                @logger.error 'Snapshot parent descriptor missing or unsafe; refusing to clone'
+                return false
+            end
             disk_name = disk.chomp('.vmdk')
             parent_disk_name = parent_disk.chomp('.vmdk')
 
@@ -298,9 +318,9 @@ class ESXi::VirtualMachine
 
         # The snapshot mapping recorded at prepare must still describe the
         # source VM after shutdown, not an intervening snapshot/reconfiguration.
-        refresh_vmx
+        vmx = refresh_vmx
         expected_disks = state['disks'].map { |disk| disk['active_snapshot_descriptor'] }
-        unless active_disks.sort == expected_disks.sort && poweroff?
+        unless vmx && self.class.active_vmdks(vmx).sort == expected_disks.sort && poweroff?
             @logger.error 'Source snapshot mapping changed since prepare; preserving state'
             return false
         end
@@ -398,7 +418,8 @@ class ESXi::VirtualMachine
         vmx_verified = verify_vmx_base_disks(state, state_file)
         if !snapshot_removed || !vmx_verified
             snapshot_name = state['snapshot_name']
-            puts "Warning: failed to fully clean up VMware snapshot #{snapshot_name}; prepared state was #{state_file}."
+            @logger.error "Snapshot cleanup unverified for #{snapshot_name}; retaining apply marker and converted disks at #{results_dir}"
+            return false
         end
 
         live_storage_transfer_cleanup(transfer_dir)
@@ -492,20 +513,18 @@ class ESXi::VirtualMachine
 
     def refresh_vmx
         @logger.info "Reading vmx file #{@vmx_file}"
+        # A failed copy must not make an empty or stale VMX authoritative.
+        @vmx = {}
+        vmx = read_vmware_descriptor(@vmx_file)
+        return nil unless vmx && !self.class.active_vmdks(vmx).empty?
 
-        file = Tempfile.create
-        @client.pull_files(@vmx_file, file.path)
-        vmx = ESXi::Client.parse_vmware_file(file.path)
-
-        @logger.debug vmx.to_yaml
         @vmx = vmx
-        vmx
     end
 
     def vmdk_info(fileName)
-        file = Tempfile.create
-        @client.pull_files(storage_path(fileName), file.path)
-        ESXi::Client.parse_vmware_file(file.path)
+        return nil unless local_vmdk_name?(fileName)
+
+        read_vmware_descriptor(storage_path(fileName))
     end
 
     # Output based on vim-cmd vmsvc/power.getstate $vmid
@@ -522,17 +541,17 @@ class ESXi::VirtualMachine
     end
 
     def vmwaretools?
-        load_summary
+        summary = load_summary
 
-        # @summary string output is tricky to convert into a Hash
-        @summary.include?('toolsStatus = "toolsOk"') &&
-        @summary.include?('toolsRunningStatus = "guestToolsRunning"')
+        summary.is_a?(String) &&
+            summary.include?('toolsStatus = "toolsOk"') &&
+            summary.include?('toolsRunningStatus = "guestToolsRunning"')
     end
 
     def load_summary
         @summary = @client.vm_summary(@id)
 
-        if @summary.empty?
+        if !@summary.is_a?(String) || @summary.empty?
             message = "Failed to read VM #{@name} summary"
             @logger.error message
             return
@@ -542,7 +561,7 @@ class ESXi::VirtualMachine
     end
 
     def active_disks
-        refresh_vmx if @vmx.empty?
+        return [] if @vmx.empty? && !refresh_vmx
 
         disks = self.class.active_vmdks(@vmx)
         @logger.info("VM #{@name} has the following active disks: #{disks}")
@@ -552,6 +571,31 @@ class ESXi::VirtualMachine
     end
 
     private
+
+    def local_vmdk_name?(name)
+        name.is_a?(String) && name.match?(/\A[A-Za-z0-9_.-]+\.vmdk\z/) &&
+            ESXi::Client.verifiable_delta_path?(storage_path(name))
+    end
+
+    def read_vmware_descriptor(source)
+        return nil unless ESXi::Client.verifiable_delta_path?(source)
+
+        Tempfile.create(['oneswap-descriptor-', '.tmp']) do |file|
+            path = file.path
+            file.close
+            return nil unless @client.pull_files(source, Shellwords.escape(path))
+
+            info = File.lstat(path)
+            return nil unless info.file? && !info.symlink? && info.size.positive? && info.size <= 1024 * 1024
+
+            descriptor = ESXi::Client.parse_vmware_file(path)
+            return descriptor unless descriptor.empty?
+        end
+        nil
+    rescue StandardError => e
+        @logger.error "Unable to read VMware descriptor: #{e.class}"
+        nil
+    end
 
     def prepared_delta_binding?(target_dir, state)
         return false unless state.is_a?(Hash) && state['vm_name'] == @name &&
@@ -690,7 +734,22 @@ class ESXi::VirtualMachine
     end
 
     def write_live2kvm_state(target_dir, state)
-        File.write(live2kvm_state_file(target_dir), state.to_yaml)
+        path = live2kvm_state_file(target_dir)
+        dir = File.dirname(path)
+        info = File.lstat(dir)
+        return false unless info.directory? && !info.symlink? && (info.mode & 0o022).zero?
+        return false if File.symlink?(path)
+
+        # A partially written state must never replace a usable checkpoint.
+        Tempfile.create(['.oneswap-state-', '.yaml'], dir) do |file|
+            file.write(state.to_yaml)
+            file.flush
+            file.fsync
+            tmp_path = file.path
+            file.close
+            File.rename(tmp_path, path)
+            File.open(dir, File::RDONLY) { |directory| directory.fsync }
+        end
         true
     rescue StandardError => e
         @logger.error "Failed to write delta migration state: #{e.message}"
@@ -799,8 +858,18 @@ class ESXi::VirtualMachine
         still_active = []
 
         12.times do |attempt|
-            refresh_vmx
-            active_disks = self.class.active_vmdks(@vmx)
+            vmx = refresh_vmx
+            unless vmx
+                sleep 5 if attempt < 11
+                next
+            end
+            active_disks = self.class.active_vmdks(vmx)
+            expected_bases = state['disks'].to_a.map { |disk| disk['parent_base_descriptor'] }.compact
+            if !expected_bases.empty? && active_disks.sort != expected_bases.sort
+                still_active = active_disks
+                sleep 5 if attempt < 11
+                next
+            end
             still_active = active_disks & snapshot_disks
             still_active += active_disks.select {|disk| snapshot_descriptor?(disk) }
             still_active.uniq!

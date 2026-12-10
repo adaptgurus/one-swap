@@ -7,13 +7,14 @@ require_relative '../esxi_vm'
 
 class ESXiDeltaIntegrityTest < Minitest::Test
     class Remote
-        attr_accessor :bytes, :corrupt, :changed, :powered_off
+        attr_accessor :bytes, :corrupt, :changed, :powered_off, :copy_ok
         attr_reader :copies
 
         def initialize
             @bytes = 'snapshot data'
             @copies = 0
             @powered_off = true
+            @copy_ok = true
         end
 
         def delta_file_sha256(_path)
@@ -26,6 +27,7 @@ class ESXiDeltaIntegrityTest < Minitest::Test
 
         def pull_files(_source, target)
             @copies += 1
+            return false unless @copy_ok
             path = Shellwords.split(target).fetch(0)
             File.binwrite(path, @corrupt ? 'bad data' : @bytes)
             @bytes = 'changed remotely' if @changed
@@ -42,6 +44,8 @@ class ESXiDeltaIntegrityTest < Minitest::Test
         instance.instance_variable_set(:@name, 'vm1')
         instance.instance_variable_set(:@id, 7)
         instance.instance_variable_set(:@vm_storage, '/vmfs/volumes/datastore/vm1')
+        instance.instance_variable_set(:@vmx_file, '/vmfs/volumes/datastore/vm1/vm1.vmx')
+        instance.instance_variable_set(:@vmx, {})
         instance.instance_variable_set(:@client, remote)
         instance.instance_variable_set(:@logger, Logger.new(nil))
         instance
@@ -86,6 +90,33 @@ class ESXiDeltaIntegrityTest < Minitest::Test
             refute instance.live2kvm_prepare(dir)
             refute instance.live2kvm_cleanup(dir)
             assert_equal 'partial', File.read(marker)
+        end
+    end
+
+    def test_failed_vmx_copy_does_not_reuse_stale_inventory
+        remote = Remote.new
+        instance = vm(remote)
+        remote.bytes = %(scsi0:0.fileName = "disk-000001.vmdk"\n)
+        assert_equal 'disk-000001.vmdk', instance.refresh_vmx['scsi0:0.fileName']
+        remote.copy_ok = false
+        assert_nil instance.refresh_vmx
+        assert_empty instance.active_disks
+    end
+
+    def test_empty_disk_inventory_is_not_authoritative
+        remote = Remote.new
+        remote.bytes = %(displayName = "vm1"\n)
+        assert_nil vm(remote).refresh_vmx
+    end
+
+    def test_prepared_checkpoint_replaces_previous_state
+        Dir.mktmpdir do |dir|
+            instance = vm(Remote.new)
+            transfer = File.join(dir, 'esxi_client-vm1')
+            Dir.mkdir(transfer, 0o700)
+            assert instance.send(:write_live2kvm_state, dir, {'vm_id' => 7})
+            assert instance.send(:write_live2kvm_state, dir, {'vm_id' => 7, 'delta' => 12})
+            assert_equal({'vm_id' => 7, 'delta' => 12}, instance.live2kvm_state(dir))
         end
     end
 
